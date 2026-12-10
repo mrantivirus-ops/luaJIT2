@@ -60,6 +60,7 @@ ljx_asm_run:
     push    r13
     push    r14
     push    r15
+    push    rax                /* align: 7 pushes => rsp%16==0 in loop */
     mov     r15, [rdi + VM_L]
     mov     r14, [rdi + VM_STACK]
     mov     r12, [rdi + VM_BASE]
@@ -69,15 +70,8 @@ ljx_asm_run:
     mov     rcx, [rcx + P_insns]
     mov     eax, dword ptr [rdi + VM_PC]
     lea     r13, [rcx + rax*4]      /* pc as byte pointer */
-    /* seed the top-level frame record so .Lpop is uniform */
-    push    0                      /* sentinel: no caller callwin */
-    push    r11                     /* cl */
-    push    r12                     /* base */
-    push    r13                     /* pc */
-    push    rbp                     /* top */
-    mov     [rip + .Lvmctx], rdi
+    mov     rbx, rdi                 /* rbx = VMCtx* for the whole run */
     mov     [rdi + 80], rsi          /* VM_CALLWIN = top-level win */
-    lea     rbx, [rip + .Ldispatch_table]
     jmp     .Ldispatch
 
 .Ldispatch:
@@ -85,7 +79,8 @@ ljx_asm_run:
     mov     edx, eax
     shr     edx, 26
     add     r13, 4
-    jmp     qword ptr [rbx + rdx*8]
+    lea     rcx, [rip + .Ldispatch_table]
+    jmp     qword ptr [rcx + rdx*8]
 
 /* ---------- hot handlers ---------- */
 
@@ -628,7 +623,7 @@ cmp     rdx, r8
 
 /* ---------- slow path: one full instruction through C ---------- */
 .Lslow:
-    mov     rax, [rip + .Lvmctx]
+    mov     rax, rbx
     mov     [rax + VM_L], r15
     mov     [rax + VM_STACK], r14
     mov     [rax + VM_BASE], r12
@@ -645,19 +640,26 @@ cmp     rdx, r8
     mov     rdi, rax
     call    ljxai_step@PLT
     mov     rsi, rax                /* code */
-    mov     rax, [rip + .Lvmctx]
+    mov     rax, rbx
     cmp     esi, 2
     je      .Lerr
+    cmp     esi, 5
+    je      .Lret5                  /* RETURN: exit this frame */
     cmp     esi, 1
     je      .Lnewframe
-    cmp     esi, 3
-    je      .Lret3
     /* code 0: top may have moved; PLT calls clobber volatile r11, so
      * the closure register is reloaded from the context */
     mov     ebp, dword ptr [rax + VM_TOP]
     mov     r11, [rax + VM_CL]
     mov     r14, [rax + VM_STACK]
     mov     r12, [rax + VM_BASE]
+    /* rbx (ctx) and r15 (L) are callee-saved: they survive C calls;
+     * the 88/96 slots are stale across nested runs - never reload them */
+    /* r13 recomputed from ctx.pc (C may have moved it) */
+    mov     rdx, [rax + VM_PC]
+    mov     rcx, [r11 + C_p]
+    mov     rcx, [rcx + P_insns]
+    lea     r13, [rcx + rdx*4]
     jmp     .Ldispatch
 
 .Lnewframe:
@@ -673,13 +675,15 @@ cmp     rdx, r8
     mov     rcx, [r11 + C_p]
     mov     rcx, [rcx + P_insns]
     mov     r13, rcx                /* pc 0 */
+    mov     edx, 0
+    mov     [rax + VM_PC], rdx
     lea     rcx, [r12 - 8]           /* callwin = newbase - 1 */
     mov     [rax + 80], rcx
     jmp     .Ldispatch
-
-.Lret3:
-    mov     ecx, dword ptr [rax + VM_AOUT]
-    jmp     .Ldo_return1
+.Lret5:
+    /* RETURN handled in C: results copied, upvalues closed; exit frame */
+    xor     eax, eax
+    jmp     .Lexit
 
 /* ---------- RETURN ---------- */
 .Lh_RETURN:
@@ -695,7 +699,8 @@ cmp     rdx, r8
     lea     r8d, [rdx - 1]
 1:
     /* close upvalues at this frame, then copy n values to callwin */
-    mov     rax, [rip + .Lvmctx]
+    mov     rax, rbx
+    mov     [rax + VM_AOUT], r8     /* report n to the C caller */
     mov     [rax + VM_L], r15
     mov     [rax + VM_STACK], r14
     mov     [rax + VM_BASE], r12
@@ -703,26 +708,16 @@ cmp     rdx, r8
     mov     [rax + VM_CL], r11
     mov     rdi, rax
     call    ljxai_close@PLT
-    mov     rax, [rip + .Lvmctx]
+    mov     rax, rbx
     mov     r10, [rax + 80]         /* dst = callwin */
     lea     rsi, [r12 + rcx*8]      /* src = base[a] */
     mov     rcx, r8
     rep movsq
-.Lpop:
-    pop     rbp
-    pop     r13
-    pop     r12
-    pop     r11
-    pop     r10
-    test    r10, r10
-    jz      .Ltop_exit
-    mov     rcx, [rip + .Lvmctx]
-    mov     [rcx + 80], r10
-    jmp     .Ldispatch
+/* .Lpop retired: frames are managed by C (interp_asm.c) */
 
 .Ldo_return1:
     /* tailcall-to-C result at register ecx: RETURN 1 semantics */
-    mov     rax, [rip + .Lvmctx]
+    mov     rax, rbx
     mov     [rax + VM_L], r15
     mov     [rax + VM_STACK], r14
     mov     [rax + VM_BASE], r12
@@ -730,11 +725,12 @@ cmp     rdx, r8
     mov     [rax + VM_CL], r11
     mov     rdi, rax
     call    ljxai_close@PLT
-    mov     rax, [rip + .Lvmctx]
+    mov     rax, rbx
     mov     r10, [rax + 80]
     mov     rdx, [r12 + rcx*8]
     mov     [r10], rdx
-    jmp     .Lpop
+    xor     eax, eax
+    jmp     .Lexit
 
 .Ltop_exit:
     xor     eax, eax
@@ -745,8 +741,9 @@ cmp     rdx, r8
     jmp     .Lexit
 
 .Lexit:
-    mov     rcx, [rip + .Lvmctx]
+    mov     rcx, rbx
     mov     [rcx + VM_STATUS], eax
+    add     rsp, 8              /* drop alignment pad */
     pop     r15
     pop     r14
     pop     r13
@@ -770,23 +767,21 @@ ljx_mod_fast:
     movq    xmm0, [rip + .Lnan]
     ret
 
+
     .data
     .align 16
 .Lsign:
     .quad   0x8000000000000000
 .Lnan:
     .quad   0xfff8000000000000
-    .align 8
-.Lvmctx:
-    .quad   0
 
     .align 64
 .Ldispatch_table:
     .quad   .Lh_MOVE        /* 0 MOVE */
     .quad   .Lh_LOADK        /* 1 LOADK */
     .quad   .Lslow           /* 2 LOADKX */
-    .quad   .Lslow           /* 3 LOADNIL */
-    .quad   .Lslow           /* 4 LOADBOOL */
+    .quad   .Lh_LOADNIL      /* 3 */
+    .quad   .Lh_LOADBOOL     /* 4 */
     .quad   .Lh_ADD          /* 5 */
     .quad   .Lh_SUB          /* 6 */
     .quad   .Lh_MUL          /* 7 */
@@ -816,7 +811,7 @@ ljx_mod_fast:
     .quad   .Lslow           /* 31 SETUPVAL */
     .quad   .Lslow           /* 32 CALL */
     .quad   .Lslow           /* 33 TAILCALL */
-    .quad   .Lh_RETURN       /* 34 */
+    .quad   .Lslow           /* 34 RETURN (C: frame exit) */
     .quad   .Lslow           /* 35 VARARG */
     .quad   .Lslow           /* 36 CLOSURE */
     .quad   .Lslow           /* 37 CLOSE */

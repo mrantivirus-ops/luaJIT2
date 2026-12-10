@@ -65,7 +65,11 @@ typedef struct VMCtx {
     Value *newbase;
     uint32_t newtop;
     Value *callwin;     /* results slot for the current frame (asm) */
+    uint64_t rbx_save;  /* dispatch table (asm spill slot) */
+    uint64_t r15_save;  /* lua_State (asm spill slot) */
 } VMCtx;
+
+int ljx_asm_run(VMCtx *vm, Value *callwin);
 
 /* keep in sync with interp.S VMCTX_* offsets */
 #define VMCTX_FIELDS   X(L, 0) X(stack, 8) X(pc, 16) X(base, 24) X(top, 32)   X(cl, 40) X(status, 48) X(a_out, 52) X(newcl, 56)   X(newbase, 64) X(newtop, 72)
@@ -125,6 +129,32 @@ static Value rk(const Value *base, const Value *k, uint32_t rk_) {
     return ISK(rk_) ? k[RK_INDEX(rk_)] : base[rk_];
 }
 
+static bool rawequal(Value x, Value y) {
+    if (val_isnum(x) && val_isnum(y)) {
+        return val_num(x) == val_num(y);
+    }
+    return x == y;
+}
+
+static int32_t cmp_order(Value x, Value y) {
+    if (val_isnum(x) && val_isnum(y)) {
+        const double a = val_num(x);
+        const double b = val_num(y);
+        if (a < b) { return -1; }
+        if (a > b) { return 1; }
+        return 0;
+    }
+    if (val_tag(x) == LJX_TAG_STR && val_tag(y) == LJX_TAG_STR) {
+        const String *sa = (const String *)unbox_ptr(x);
+        const String *sb = (const String *)unbox_ptr(y);
+        uint32_t n = sa->len < sb->len ? sa->len : sb->len;
+        int c = memcmp(sa->data, sb->data, n);
+        if (c != 0) { return c < 0 ? -1 : 1; }
+        return sa->len < sb->len ? -1 : (sa->len == sb->len ? 0 : 1);
+    }
+    return -2;
+}
+
 /* close upvalues at the frame base (asm RETURN path) */
 void ljxai_close(VMCtx *vm) {
     ljx_upval_close(vm->L, (uint32_t)(vm->base - vm->stack));
@@ -133,6 +163,8 @@ void ljxai_close(VMCtx *vm) {
 int ljxai_step(VMCtx *vm) {
     const Proto *p = vm->cl->p;
     uint32_t i = p->insns[vm->pc];
+    if (getenv("LJX_TRACE")) fprintf(stderr, "[step ctx=%p pc=%u op=%u a=%u b=%u c=%u]\n",
+        (void*)vm, vm->pc, insn_op(i), insn_a(i), insn_b(i), insn_c(i));
     uint32_t op = insn_op(i), a = insn_a(i), b = insn_b(i), c = insn_c(i);
     Value *base = vm->base;
     vm->pc++;
@@ -216,6 +248,51 @@ int ljxai_step(VMCtx *vm) {
         base[a] = box_ptr(LJX_TAG_CLO, nc);
         return 0;
     }
+    case OP_EQ: case OP_LT: case OP_LE: {
+        Value x2 = rk(base, p->consts, b);
+        Value y2 = rk(base, p->consts, c);
+        bool res = false;
+        if (op == OP_EQ) {
+            res = rawequal(x2, y2);
+        } else {
+            int32_t o = cmp_order(x2, y2);
+            if (o == -2) {
+                vm->status = 1;
+                fprintf(stderr, "ljx: attempt to compare incomparable values\n");
+                return 2;
+            }
+            res = (op == OP_LT) ? (o < 0) : (o <= 0);
+        }
+        if (res != (a != 0)) { vm->pc++; }
+        return 0;
+    }
+    case OP_TEST:
+        if (val_isfalse(base[a]) != (c != 0)) { vm->pc++; }
+        return 0;
+    case OP_TESTSET:
+        if (val_isfalse(base[b]) == (c != 0)) {
+            base[a] = base[b];
+        } else {
+            vm->pc++;
+        }
+        return 0;
+    case OP_GETUPVAL: {
+        Upval *uv = vm->cl->upvals[b];
+        if (uv == NULL) {
+            vm->status = 1;
+            fprintf(stderr, "ljx: unbound upvalue\n");
+            return 2;
+        }
+        base[a] = (uv->slot == LJX_UV_CLOSED) ? uv->val
+                                             : vm->stack[uv->slot];
+        return 0;
+    }
+    case OP_LOADKX: {
+        uint32_t ax = insn_ax(p->insns[vm->pc]);
+        vm->pc++;
+        base[a] = p->consts[ax];
+        return 0;
+    }
     case OP_CLOSE:
         ljx_upval_close(vm->L, (uint32_t)(vm->base - vm->stack) + a);
         return 0;
@@ -252,7 +329,9 @@ int ljxai_step(VMCtx *vm) {
         CFunc *cf = (CFunc *)unbox_ptr(itv);
         CArgs ca;
         ca.L = vm->L;
-        ca.v = base + a + 1;
+        ca.v = base + a + 3;      /* separate results window */
+        ca.v[0] = base[a + 1];    /* state */
+        ca.v[1] = base[a + 2];    /* control */
         ca.n = 2;
         ca.want = c;
         ca.nres = 0;
@@ -284,12 +363,34 @@ int ljxai_step(VMCtx *vm) {
         if (val_tag(fv) == LJX_TAG_CLO) {
             Closure *cl = (Closure *)unbox_ptr(fv);
             const Proto *cp = cl->p;
-            vm->newcl = cl;
-            vm->newbase = win + 1;
-            uint32_t top = cp->framesize < narg ? narg : cp->framesize;
             for (uint32_t k = narg; k < cp->framesize; k++) { win[1 + k] = LJX_NIL; }
-            vm->newtop = top;
-            return 1;
+            /* nested asm run of the callee: results land at win */
+            VMCtx sub;
+            memset(&sub, 0, sizeof sub);
+            sub.L = vm->L;
+            sub.stack = vm->stack;
+            sub.base = win + 1;
+            sub.top = cp->framesize;   /* portable: topidx = framesize */
+            sub.cl = cl;
+            sub.pc = 0;
+            sub.callwin = win;
+            sub.rbx_save = vm->rbx_save;
+            sub.r15_save = vm->r15_save;
+            int rc = ljx_asm_run(&sub, win);
+            if (getenv("LJX_TRACE")) fprintf(stderr, "[child rc=%d aout=%u got-path]\n", rc, sub.a_out);
+            if (rc != 0) { vm->status = 1; return 2; }
+            /* fixed results: nil-fill from got count; multret: top=a+got */
+            uint32_t got = sub.a_out;  /* see below: callee reports nres */
+            if (c == 0) {
+                vm->top = a + got;
+            } else {
+                uint32_t w = c - 1;
+                for (uint32_t k = 0; k < w; k++) {
+                    win[k] = (k < got) ? win[k] : LJX_NIL;
+                }
+                vm->top = p->framesize;
+            }
+            return 0;
         }
         if (val_tag(fv) == LJX_TAG_CFUN) {
             CFunc *cf = (CFunc *)unbox_ptr(fv);
@@ -316,6 +417,14 @@ int ljxai_step(VMCtx *vm) {
         fprintf(stderr, "ljx: attempt to call a non-function value\n");
         return 2;
     }
+    case OP_RETURN: {
+        uint32_t n = (b == 0) ? 1 : (b - 1);
+        ljx_upval_close(vm->L, (uint32_t)(vm->base - vm->stack));
+        Value *dst = vm->callwin;
+        for (uint32_t k = 0; k < n; k++) { dst[k] = base[a + k]; }
+        vm->a_out = n;
+        return 5;
+    }
     case OP_TAILCALL: {
         Value *twin = base + a;
         uint32_t na = (b == 0)
@@ -330,9 +439,11 @@ int ljxai_step(VMCtx *vm) {
             ca.want = 1;
             ca.nres = 0;
             if (cf->fn(&ca) != 0) { vm->status = 1; return 2; }
-            twin[0] = ca.nres > 0 ? twin[1] : LJX_NIL;
-            vm->a_out = a;
-            return 3;
+            /* behaves like RETURN 1: close upvalues, deliver to win */
+            ljx_upval_close(vm->L, (uint32_t)(vm->base - vm->stack));
+            vm->callwin[0] = ca.nres > 0 ? twin[1] : LJX_NIL;
+            vm->a_out = 1;
+            return 5;
         }
         if (val_tag(fv) != LJX_TAG_CLO) {
             vm->status = 1;
@@ -342,14 +453,30 @@ int ljxai_step(VMCtx *vm) {
         Closure *cl2 = (Closure *)unbox_ptr(fv);
         for (uint32_t k = 0; k < na; k++) { twin[k] = twin[k + 1]; }
         for (uint32_t k = na; k < cl2->p->framesize; k++) { twin[k] = LJX_NIL; }
-        vm->newcl = cl2;
-        vm->newbase = twin;
-        vm->newtop = cl2->p->framesize < na ? na : cl2->p->framesize;
-        vm->pc = 0;
-        return 1;
+        /* run the callee over the tail window; then behave like
+         * RETURN n at a: results to callwin, upvalues closed */
+        VMCtx sub;
+        memset(&sub, 0, sizeof sub);
+        sub.L = vm->L;
+        sub.stack = vm->stack;
+        sub.base = twin;
+        sub.top = cl2->p->framesize;   /* portable: topidx = framesize */
+        sub.cl = cl2;
+        sub.pc = 0;
+        sub.callwin = twin;
+        int rc = ljx_asm_run(&sub, twin);
+        if (rc != 0) { vm->status = 1; return 2; }
+        uint32_t n = sub.a_out;
+        ljx_upval_close(vm->L, (uint32_t)(vm->base - vm->stack));
+        Value *dst = vm->callwin;
+        for (uint32_t k = 0; k < n; k++) { dst[k] = twin[k]; }
+        vm->a_out = n;
+        return 5;
     }
     default:
         vm->status = 1;
+        fprintf(stderr, "ljx: internal: bad opcode %u at pc %u\n", op,
+                vm->pc - 1);
         return 2;
     }
 }
