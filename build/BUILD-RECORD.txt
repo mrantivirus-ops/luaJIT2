@@ -1,4 +1,4 @@
 compiler: 
 mode: strict
-revision: b1ebe45
+revision: e7485a8
 flags: -std=c23 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wold-style-definition -Wcast-align -Wcast-qual -Wformat=2 -Wundef -Wvla -Walloca -Warray-bounds -Wuninitialized -Wrestrict -Wreturn-type -Werror -O2
