@@ -148,13 +148,26 @@ struct Closure {
     uint32_t nupvals;
 };
 
+typedef struct lua_State lua_State;
+
+/* C function call view: the interpreter fills one of these and hands it to
+ * the CFunc entry; results are written back into the same window (LJX
+ * 14.2).  nres reports how many window slots hold results. */
+typedef struct CArgs {
+    lua_State *L;
+    Value *v;      /* base of the argument window */
+    uint32_t n;    /* argument count */
+    uint32_t want; /* result slots the caller expects (0: discard) */
+    uint32_t nres; /* results written by the callee */
+} CArgs;
+
 typedef struct CFunc {
     GCobj g;
-    int (*fn)(struct lua_State *L);
+    int (*fn)(CArgs *a);
     const char *name;
 } CFunc;
 
-typedef struct lua_State {
+struct lua_State {
     Value *stack;
     uint32_t stacksize;   /* in slots */
     uint32_t top;         /* first free slot index */
@@ -167,7 +180,7 @@ typedef struct lua_State {
     GCobj *all;           /* chain of all live GC objects */
     uint64_t bytes;       /* live payload bytes */
     uint64_t threshold;
-} lua_State;
+};
 
 /*
  * Bytecode instruction word (32 bits):
@@ -303,6 +316,37 @@ void ljx_mem_free(const void *p, size_t n);
 
 /* ---- string interning (runtime/strtab.c) ---- */
 String *ljx_str_new(lua_State *L, const char *p, uint32_t len);
+
+/* ---- runtime objects (runtime/gc.c) ---- */
+/* mark-and-sweep collection; roots: globals, whole value stack, open
+ * upvalues, error value.  Called at allocation sites owned by the runtime
+ * (LJX-ARCH-001 13.1). */
+void ljx_gc_collect(lua_State *L);
+/* open (stack-indexed) upvalue for slot; closes to a value cell */
+Upval *ljx_upval_open(lua_State *L, uint32_t slot);
+/* close every open upvalue at or above stack slot */
+void ljx_upval_close(lua_State *L, uint32_t slot);
+/* hybrid array/hash table (LJX-ARCH-001 12.1-12.3); size hints are
+ * rounded to powers of two */
+Table *ljx_tab_new(lua_State *L, uint32_t asize_hint, uint32_t hsize_hint);
+Value ljx_tab_get(lua_State *L, const Table *t, Value key);
+void ljx_tab_set(lua_State *L, Table *t, Value key, Value v);
+uint32_t ljx_tab_len(const Table *t);
+/* closure over a verified proto; upvalues are bound by the caller */
+Closure *ljx_closure_new(lua_State *L, const Proto *p);
+Value ljx_global_get(lua_State *L, const String *name);
+void ljx_global_set(lua_State *L, const String *name, Value v);
+
+/* ---- base library (runtime/lib.c) ---- */
+/* installs print/write/clock/tonumber/tostring/type, math.*, string.format,
+ * os.clock, os.time into the globals table */
+void ljx_lib_init(lua_State *L);
+
+/* ---- bytecode verification (bytecode/verify.c) ---- */
+/* returns 1 when every operand, branch target, and child proto in p (and
+ * all descendants) satisfies the encoding contract; on failure writes the
+ * first defect to err (bounded by errsz) and returns 0 (LJX-ARCH-001 4.5) */
+bool ljx_verify(const Proto *p, char *err, size_t errsz);
 
 /* ---- front end (frontend/) ---- */
 /* compiles source; returns main proto or NULL with *err set to a malloc'd

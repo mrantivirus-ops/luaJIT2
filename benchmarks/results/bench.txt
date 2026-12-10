@@ -1,0 +1,6 @@
+ljx vs luajit -j off (interpreter-only), same machine, single run each:
+
+nbody: ljx 0.022s  luajit-joff 0.005s ljx: RUN-FAIL
+mandel: ljx 6.868s  luajit-joff 0.852s 
+gc-stress: ljx 0.349s  luajit-joff 0.053s 
+fannkuch: ljx 0.002s  luajit-joff 0.002s 
