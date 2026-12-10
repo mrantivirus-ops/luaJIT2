@@ -520,8 +520,9 @@ static int discharge2reg(FuncState *fs, Exp *e, int reg) {
         break;
     case EK_CONC: {
         int a = e->reg;
+        /* C is the operand COUNT read from R(B), not the end register */
         cg_emit(fs, mk_ABC(OP_CONCAT, (uint32_t)a, (uint32_t)a,
-                           (uint32_t)(a + e->nres - 1)));
+                           (uint32_t)e->nres));
         if (a != reg) { cg_emit(fs, mk_ABC(OP_MOVE, (uint32_t)reg, (uint32_t)a, 0)); }
         break;
     }
@@ -982,6 +983,15 @@ void cg_unop(FuncState *fs, Exp *e, int token) {
         e->kidx = cg_knum(fs, -a);
         return;
     }
+    if (token == '#') {
+        /* constant lengths of string literals fold at compile time */
+        if (e->kind == EK_STR) {
+            const String *s = (const String *)unbox_ptr(fs->p->consts[e->kidx]);
+            e->kind = EK_NUM;
+            e->kidx = cg_knum(fs, (double)s->len);
+            return;
+        }
+    }
     cg_discharge_anyreg(fs, e);
     int s = cg_valreg(e);
     if (e->kind == EK_LOCAL && e->reg == fs->freereg - 1) {
@@ -1012,6 +1022,11 @@ void cg_finish(FuncState *fs) {
         (insn_op(cg_last(fs)) == OP_RETURN || insn_op(cg_last(fs)) == OP_TAILCALL);
     if (!last_is_ret) {
         cg_emit(fs, mk_ABC(OP_RETURN, 0, 1, 0));
+    }
+    /* a function with no registers still needs one frame slot for the
+     * implicit final RETURN (verifier: framesize >= 1) */
+    if (fs->p->framesize < (uint32_t)(fs->p->nparams ? fs->p->nparams : 1)) {
+        fs->p->framesize = (uint16_t)(fs->p->nparams ? fs->p->nparams : 1);
     }
     /* locals still live at the function end close here */
     for (uint32_t i = 0; i < fs->p->nlocs; i++) {

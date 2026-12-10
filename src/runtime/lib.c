@@ -1,10 +1,12 @@
 #include "ljx.h"
+#include "vm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <time.h>
 #include <inttypes.h>
+#include <ctype.h>
 
 /* Base library: C functions installed into the globals table.  Each entry
  * reads the argument window through CArgs and writes its results back into
@@ -14,6 +16,9 @@
 static Value arg(const CArgs *a, uint32_t i) {
     return i < a->n ? a->v[i] : LJX_NIL;
 }
+
+/* allocate and link a C function object into the GC chain */
+static CFunc *cfnew(lua_State *L, int (*fn)(CArgs *), const char *name);
 
 static bool arg_num(const CArgs *a, uint32_t i, double *out) {
     Value v = arg(a, i);
@@ -309,6 +314,677 @@ static int cf_type(CArgs *a) {
     return 0;
 }
 
+/* ---- base library extensions ---- */
+
+static int cf_select(CArgs *a) {
+    if (a->n < 1) { return -1; }
+    Value n = a->v[0];
+    if (val_tag(n) == LJX_TAG_STR) {
+        /* select('#', ...) returns the argument count */
+        const String *s = (const String *)unbox_ptr(n);
+        if (s->len == 1 && s->data[0] == '#') {
+            a->v[0] = box_num((double)(a->n - 1));
+            a->nres = 1;
+            return 0;
+        }
+        return -1;
+    }
+    if (!val_isnum(n)) { return -1; }
+    double d = val_num(n);
+    int64_t k = (int64_t)d;
+    if (k < 0) { k = (int64_t)(a->n - 1) + k + 1; }
+    if (k < 1) { return -1; }
+    uint32_t from = (uint32_t)k;
+    if (from >= a->n) {
+        a->v[0] = LJX_NIL;
+        a->nres = 1;
+        return 0;
+    }
+    uint32_t m = a->n - from;
+    for (uint32_t i = 0; i < m; i++) { a->v[i] = a->v[from + i]; }
+    a->nres = m;
+    return 0;
+}
+
+static int cf_unpack(CArgs *a) {
+    Value tv = arg(a, 0);
+    if (val_tag(tv) != LJX_TAG_TAB) { return -1; }
+    const Table *t = (const Table *)unbox_ptr(tv);
+    uint32_t n = ljx_tab_len(t);
+    double i = 1, j = (double)n;
+    if (arg_num(a, 2, &i) && i >= 1) {
+        if (arg_num(a, 3, &j)) {
+            if (j < i) { a->nres = 0; return 0; }
+        } else {
+            j = (double)n;
+        }
+    } else {
+        i = 1;
+    }
+    uint32_t from = (uint32_t)i;
+    uint32_t cnt = (uint32_t)((int64_t)j - (int64_t)i + 1);
+    if (cnt > a->want) { cnt = a->want; }
+    for (uint32_t k = 0; k < cnt; k++) {
+        a->v[k] = (from + k <= n) ? t->array[from + k - 1] : LJX_NIL;
+    }
+    a->nres = cnt;
+    return 0;
+}
+
+/* ipairs iterator triple (array part walk; stops at first nil) */
+static int cf_iarray_next(CArgs *a) {
+    Value tv = a->v[0];
+    if (val_tag(tv) != LJX_TAG_TAB) { return -1; }
+    const Table *t = (const Table *)unbox_ptr(tv);
+    double d = 0;
+    if (!arg_num(a, 1, &d)) { return -1; }
+    uint64_t i = (uint64_t)d + 1;
+    if (i >= t->asize || t->array[i] == LJX_NIL) {
+        a->v[0] = LJX_NIL;
+        a->nres = 1;
+        return 0;
+    }
+    a->v[0] = box_num((double)i + 1);
+    a->v[1] = t->array[i];
+    a->nres = 2;
+    return 0;
+}
+
+static int cf_ipairs(CArgs *a) {
+    if (a->n < 1 || val_tag(a->v[0]) != LJX_TAG_TAB) { return -1; }
+    Value t = a->v[0];
+    a->v[0] = box_ptr(LJX_TAG_CFUN, cfnew(a->L, cf_iarray_next, "inext"));
+    a->v[1] = t;
+    a->v[2] = box_num(0.0);
+    a->nres = 3;
+    return 0;
+}
+
+static int cf_error(CArgs *a) {
+    /* raise through the VM: value errors pass through unchanged, string
+     * errors gain position info in the interpreter's error path */
+    ljx_throw(a->L, arg(a, 0));
+    return -1;
+}
+
+static int cf_pcall(CArgs *a) {
+    if (a->n < 1) { return -1; }
+    /* arguments start at a->v[1]; run protected */
+    uint32_t got = 0;
+    int rc = ljx_pcall(a->L, a->v, a->n - 1, &got);
+    if (rc != 0) {
+        a->v[0] = LJX_FALSE;
+        a->v[1] = a->L->errval;
+        a->L->errval = LJX_NIL;
+        a->nres = 2;
+        return 0;
+    }
+    a->v[0] = LJX_TRUE;
+    for (uint32_t k = 0; k < got; k++) { a->v[1 + k] = a->v[k]; }
+    a->nres = got + 1;
+    return 0;
+}
+
+static int cf_assert(CArgs *a) {
+    if (a->n < 1 || val_isfalse(a->v[0])) {
+        Value msg = arg(a, 1);
+        if (val_tag(msg) != LJX_TAG_STR) {
+            msg = box_ptr(LJX_TAG_STR,
+                ljx_str_new(a->L, "assertion failed!", 17));
+        }
+        ljx_throw(a->L, msg);
+        return -1;
+    }
+    for (uint32_t k = 0; k < a->n; k++) { a->v[k] = a->v[k]; }
+    a->nres = a->n;
+    return 0;
+}
+
+static int cf_rawget(CArgs *a) {
+    Value tv = arg(a, 0);
+    if (val_tag(tv) != LJX_TAG_TAB) { return -1; }
+    a->v[0] = ljx_tab_get(a->L, (const Table *)unbox_ptr(tv), arg(a, 1));
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_rawset(CArgs *a) {
+    Value tv = arg(a, 0);
+    if (val_tag(tv) != LJX_TAG_TAB) { return -1; }
+    ljx_tab_set(a->L, (Table *)unbox_ptr(tv), arg(a, 1), arg(a, 2));
+    a->v[0] = a->v[0];
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_rawequal(CArgs *a) {
+    Value x = arg(a, 0), y = arg(a, 1);
+    bool r;
+    if (val_isnum(x) && val_isnum(y)) {
+        r = val_num(x) == val_num(y);
+    } else {
+        r = x == y;
+    }
+    a->v[0] = r ? LJX_TRUE : LJX_FALSE;
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_setmetatable(CArgs *a) {
+    Value tv = arg(a, 0);
+    Value mv = arg(a, 1);
+    if (val_tag(tv) != LJX_TAG_TAB) { return -1; }
+    Table *t = (Table *)unbox_ptr(tv);
+    if (val_tag(mv) == LJX_TAG_TAB) {
+        t->meta = (Table *)unbox_ptr(mv);
+    } else if (mv == LJX_NIL) {
+        t->meta = NULL;
+    } else {
+        return -1;
+    }
+    a->v[0] = tv;
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_getmetatable(CArgs *a) {
+    Value tv = arg(a, 0);
+    if (val_tag(tv) != LJX_TAG_TAB) {
+        a->v[0] = LJX_NIL;
+        a->nres = 1;
+        return 0;
+    }
+    const Table *t = (const Table *)unbox_ptr(tv);
+    if (t->meta == NULL) {
+        a->v[0] = LJX_NIL;
+    } else {
+        a->v[0] = box_ptr(LJX_TAG_TAB, t->meta);
+    }
+    a->nres = 1;
+    return 0;
+}
+
+/* ---- table library ---- */
+
+static int cf_tab_insert(CArgs *a) {
+    Value tv = arg(a, 0);
+    if (val_tag(tv) != LJX_TAG_TAB) { return -1; }
+    Table *t = (Table *)unbox_ptr(tv);
+    uint32_t n = ljx_tab_len(t);
+    if (a->n >= 3) {
+        double d = 0;
+        if (!arg_num(a, 1, &d)) { return -1; }
+        uint32_t pos = (uint32_t)d;
+        if (pos < 1 || pos > n + 1) { return -1; }
+        if (n + 1 > t->asize) {
+            uint32_t na = t->asize == 0 ? 8 : t->asize * 2;
+            if (na < n + 1) { na = (n + 1) * 2; }
+            Value *arr = (Value *)ljx_mem_realloc(t->array,
+                (size_t)na * sizeof(Value));
+            for (uint32_t z = t->asize; z < na; z++) { arr[z] = LJX_NIL; }
+            t->array = arr;
+            t->asize = na;
+        }
+        for (uint32_t k = n; k >= pos; k--) { t->array[k] = t->array[k - 1]; }
+        t->array[pos - 1] = a->v[2];
+        t->epoch++;
+        return 0;
+    }
+    if (a->n >= 2) {
+        if (n + 1 > t->asize) {
+            uint32_t na = t->asize == 0 ? 8 : t->asize * 2;
+            if (na < n + 1) { na = (n + 1) * 2; }
+            Value *arr = (Value *)ljx_mem_realloc(t->array,
+                (size_t)na * sizeof(Value));
+            for (uint32_t z = t->asize; z < na; z++) { arr[z] = LJX_NIL; }
+            t->array = arr;
+            t->asize = na;
+        }
+        t->array[n] = a->v[1];
+        t->epoch++;
+        return 0;
+    }
+    return -1;
+}
+
+static int cf_tab_remove(CArgs *a) {
+    Value tv = arg(a, 0);
+    if (val_tag(tv) != LJX_TAG_TAB) { return -1; }
+    Table *t = (Table *)unbox_ptr(tv);
+    uint32_t n = ljx_tab_len(t);
+    uint32_t pos = n;
+    if (a->n >= 2) {
+        double d = 0;
+        if (!arg_num(a, 1, &d)) { return -1; }
+        if (d < 1 || d > (double)n) {
+            a->v[0] = LJX_NIL;
+            a->nres = 1;
+            return 0;
+        }
+        pos = (uint32_t)d;
+    }
+    Value removed = t->array[pos - 1];
+    for (uint32_t k = pos - 1; k < n - 1; k++) { t->array[k] = t->array[k + 1]; }
+    if (n > 0) { t->array[n - 1] = LJX_NIL; }
+    t->epoch++;
+    a->v[0] = removed;
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_tab_concat(CArgs *a) {
+    Value tv = arg(a, 0);
+    if (val_tag(tv) != LJX_TAG_TAB) { return -1; }
+    const Table *t = (const Table *)unbox_ptr(tv);
+    const char *sep = "";
+    uint32_t seplen = 0;
+    Value sv = arg(a, 1);
+    if (val_tag(sv) == LJX_TAG_STR) {
+        const String *s = (const String *)unbox_ptr(sv);
+        sep = s->data;
+        seplen = s->len;
+    }
+    uint32_t n = ljx_tab_len(t);
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        char buf[64];
+        Value v = t->array[i];
+        if (val_isnum(v)) {
+            tostring(v, buf, sizeof buf);
+            total += strlen(buf);
+        } else if (val_tag(v) == LJX_TAG_STR) {
+            total += ((const String *)unbox_ptr(v))->len;
+        } else {
+            return -1;
+        }
+        if (i + 1 < n) { total += seplen; }
+    }
+    char *out = (char *)ljx_mem_alloc((size_t)total + 1);
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        Value v = t->array[i];
+        if (val_isnum(v)) {
+            char buf[64];
+            tostring(v, buf, sizeof buf);
+            size_t l = strlen(buf);
+            memcpy(out + off, buf, l);
+            off += l;
+        } else {
+            const String *s = (const String *)unbox_ptr(v);
+            memcpy(out + off, s->data, s->len);
+            off += s->len;
+        }
+        if (i + 1 < n) {
+            memcpy(out + off, sep, seplen);
+            off += seplen;
+        }
+    }
+    out[total] = '\0';
+    String *rs = ljx_str_new(a->L, out, (uint32_t)total);
+    ljx_mem_free(out, (size_t)total + 1);
+    a->v[0] = box_ptr(LJX_TAG_STR, rs);
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_tab_getn(CArgs *a) {
+    Value tv = arg(a, 0);
+    if (val_tag(tv) != LJX_TAG_TAB) { return -1; }
+    a->v[0] = box_num((double)ljx_tab_len((const Table *)unbox_ptr(tv)));
+    a->nres = 1;
+    return 0;
+}
+
+/* insertion sort: stable, adequate for the battery's small arrays */
+static int cf_tab_sort(CArgs *a) {
+    Value tv = arg(a, 0);
+    if (val_tag(tv) != LJX_TAG_TAB) { return -1; }
+    Table *t = (Table *)unbox_ptr(tv);
+    uint32_t n = ljx_tab_len(t);
+    bool hascmp = val_tag(arg(a, 1)) == LJX_TAG_CLO ||
+                  val_tag(arg(a, 1)) == LJX_TAG_CFUN;
+    for (uint32_t i = 1; i < n; i++) {
+        Value key = t->array[i];
+        int64_t j = (int64_t)i - 1;
+        while (j >= 0) {
+            bool less;
+            if (hascmp) {
+                /* call the comparator through the protected VM entry */
+                Value argv[3];
+                argv[0] = arg(a, 1);
+                argv[1] = t->array[j];
+                argv[2] = key;
+                uint32_t got = 0;
+                if (ljx_pcall(a->L, argv, 2, &got) != 0) { return -1; }
+                less = !val_isfalse(argv[0]);
+            } else {
+                /* raw compare: numbers and strings only */
+                Value x = t->array[j], y = key;
+                if (val_isnum(x) && val_isnum(y)) {
+                    less = val_num(x) < val_num(y);
+                } else if (val_tag(x) == LJX_TAG_STR &&
+                           val_tag(y) == LJX_TAG_STR) {
+                    const String *sx = (const String *)unbox_ptr(x);
+                    const String *sy = (const String *)unbox_ptr(y);
+                    uint32_t m = sx->len < sy->len ? sx->len : sy->len;
+                    int c = memcmp(sx->data, sy->data, m);
+                    less = c < 0 || (c == 0 && sx->len < sy->len);
+                } else {
+                    return -1;
+                }
+            }
+            if (!less) { break; }
+            t->array[j + 1] = t->array[j];
+            j--;
+        }
+        t->array[j + 1] = key;
+    }
+    t->epoch++;
+    a->nres = 0;
+    return 0;
+}
+
+/* ---- string library ---- */
+
+static int cf_str_rep(CArgs *a) {
+    Value sv = arg(a, 0);
+    if (val_tag(sv) != LJX_TAG_STR) { return -1; }
+    const String *s = (const String *)unbox_ptr(sv);
+    double d = 0;
+    if (!arg_num(a, 1, &d) || d < 0) { return -1; }
+    uint64_t n = (uint64_t)d;
+    if (n > (1u << 20)) { return -1; }
+    uint64_t total = (uint64_t)s->len * n;
+    char *out = (char *)ljx_mem_alloc((size_t)total + 1);
+    for (uint64_t k = 0; k < n; k++) {
+        memcpy(out + k * s->len, s->data, s->len);
+    }
+    out[total] = '\0';
+    String *rs = ljx_str_new(a->L, out, (uint32_t)total);
+    ljx_mem_free(out, (size_t)total + 1);
+    a->v[0] = box_ptr(LJX_TAG_STR, rs);
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_str_sub(CArgs *a) {
+    Value sv = arg(a, 0);
+    if (val_tag(sv) != LJX_TAG_STR) { return -1; }
+    const String *s = (const String *)unbox_ptr(sv);
+    int64_t len = (int64_t)s->len;
+    int64_t i = 1, j = len;
+    double d = 0;
+    if (arg_num(a, 1, &d)) {
+        i = (int64_t)d;
+        if (i < 0) { i += len + 1; }
+        if (i < 1) { i = 1; }
+        if (i > len + 1) { i = len + 1; }
+    }
+    if (arg_num(a, 2, &d)) {
+        j = (int64_t)d;
+        if (j < 0) { j += len + 1; }
+        if (j > len) { j = len; }
+        if (j < 0) { j = 0; }
+    }
+    if (i > j) {
+        a->v[0] = box_ptr(LJX_TAG_STR, ljx_str_new(a->L, "", 0));
+        a->nres = 1;
+        return 0;
+    }
+    uint64_t n = (uint64_t)(j - i + 1);
+    String *rs = ljx_str_new(a->L, s->data + (i - 1), (uint32_t)n);
+    a->v[0] = box_ptr(LJX_TAG_STR, rs);
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_str_upper(CArgs *a) {
+    Value sv = arg(a, 0);
+    if (val_tag(sv) != LJX_TAG_STR) { return -1; }
+    const String *s = (const String *)unbox_ptr(sv);
+    char *buf = (char *)ljx_mem_alloc((size_t)s->len + 1);
+    for (uint32_t i = 0; i < s->len; i++) {
+        buf[i] = (char)toupper((unsigned char)s->data[i]);
+    }
+    buf[s->len] = '\0';
+    String *rs = ljx_str_new(a->L, buf, s->len);
+    ljx_mem_free(buf, (size_t)s->len + 1);
+    a->v[0] = box_ptr(LJX_TAG_STR, rs);
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_str_lower(CArgs *a) {
+    Value sv = arg(a, 0);
+    if (val_tag(sv) != LJX_TAG_STR) { return -1; }
+    const String *s = (const String *)unbox_ptr(sv);
+    char *buf = (char *)ljx_mem_alloc((size_t)s->len + 1);
+    for (uint32_t i = 0; i < s->len; i++) {
+        buf[i] = (char)tolower((unsigned char)s->data[i]);
+    }
+    buf[s->len] = '\0';
+    String *rs = ljx_str_new(a->L, buf, s->len);
+    ljx_mem_free(buf, (size_t)s->len + 1);
+    a->v[0] = box_ptr(LJX_TAG_STR, rs);
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_str_len(CArgs *a) {
+    Value sv = arg(a, 0);
+    if (val_tag(sv) != LJX_TAG_STR) { return -1; }
+    a->v[0] = box_num((double)((const String *)unbox_ptr(sv))->len);
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_str_byte(CArgs *a) {
+    Value sv = arg(a, 0);
+    if (val_tag(sv) != LJX_TAG_STR) { return -1; }
+    const String *s = (const String *)unbox_ptr(sv);
+    int64_t i = 1, j = 1;
+    double d = 0;
+    if (arg_num(a, 1, &d)) { i = (int64_t)d; }
+    if (arg_num(a, 2, &d)) { j = (int64_t)d; }
+    if (i < 1) { i = 1; }
+    if (j > (int64_t)s->len) { j = s->len; }
+    uint32_t cnt = 0;
+    for (int64_t k = i; k <= j && k <= (int64_t)s->len; k++) {
+        if (cnt < a->want || a->want == 0) {
+            a->v[cnt] = box_num((double)(unsigned char)s->data[k - 1]);
+            cnt++;
+        }
+    }
+    a->nres = cnt;
+    return 0;
+}
+
+static int cf_str_char(CArgs *a) {
+    char buf[256];
+    uint32_t n = a->n < sizeof buf ? a->n : (uint32_t)sizeof buf;
+    for (uint32_t i = 0; i < n; i++) {
+        double d = 0;
+        if (!arg_num(a, i, &d)) { return -1; }
+        buf[i] = (char)(int64_t)d;
+    }
+    String *rs = ljx_str_new(a->L, buf, n);
+    a->v[0] = box_ptr(LJX_TAG_STR, rs);
+    a->nres = 1;
+    return 0;
+}
+
+static int cf_str_reverse(CArgs *a) {
+    Value sv = arg(a, 0);
+    if (val_tag(sv) != LJX_TAG_STR) { return -1; }
+    const String *s = (const String *)unbox_ptr(sv);
+    char *buf = (char *)ljx_mem_alloc((size_t)s->len + 1);
+    for (uint32_t i = 0; i < s->len; i++) {
+        buf[i] = s->data[s->len - 1 - i];
+    }
+    buf[s->len] = '\0';
+    String *rs = ljx_str_new(a->L, buf, s->len);
+    ljx_mem_free(buf, (size_t)s->len + 1);
+    a->v[0] = box_ptr(LJX_TAG_STR, rs);
+    a->nres = 1;
+    return 0;
+}
+
+/* plain substring find: returns start,end indexes or nil */
+static int cf_str_find(CArgs *a) {
+    Value sv = arg(a, 0);
+    Value pv = arg(a, 1);
+    if (val_tag(sv) != LJX_TAG_STR || val_tag(pv) != LJX_TAG_STR) { return -1; }
+    const String *s = (const String *)unbox_ptr(sv);
+    const String *pat = (const String *)unbox_ptr(pv);
+    if (pat->len == 0) {
+        a->v[0] = box_num(1.0);
+        a->v[1] = box_num(0.0);
+        a->nres = 2;
+        return 0;
+    }
+    double d = 0;
+    int64_t init = 1;
+    if (arg_num(a, 2, &d)) { init = (int64_t)d; }
+    if (init < 1) { init = 1; }
+    if (init > (int64_t)s->len + 1) {
+        a->v[0] = LJX_NIL;
+        a->nres = 1;
+        return 0;
+    }
+    for (uint32_t i = (uint32_t)init - 1; i + pat->len <= s->len; i++) {
+        if (memcmp(s->data + i, pat->data, pat->len) == 0) {
+            a->v[0] = box_num((double)(i + 1));
+            a->v[1] = box_num((double)(i + pat->len));
+            a->nres = 2;
+            return 0;
+        }
+    }
+    a->v[0] = LJX_NIL;
+    a->nres = 1;
+    return 0;
+}
+
+/* gsub over literal (non-pattern) search strings, function/replacement
+ * values: string.gsub("hello world","o","0") -> "hell0 w0rld", 2 */
+static int cf_str_gsub(CArgs *a) {
+    Value sv = arg(a, 0);
+    Value pv = arg(a, 1);
+    if (val_tag(sv) != LJX_TAG_STR || val_tag(pv) != LJX_TAG_STR) { return -1; }
+    const String *s = (const String *)unbox_ptr(sv);
+    const String *pat = (const String *)unbox_ptr(pv);
+    Value rep = arg(a, 2);
+    uint32_t maxn = (uint32_t)~0u;
+    double d = 0;
+    if (arg_num(a, 3, &d)) { maxn = (uint32_t)d; }
+    /* pass 1: count matches */
+    uint32_t count = 0;
+    uint64_t outlen = 0;
+    uint32_t i = 0;
+    while (i + pat->len <= s->len && count < maxn) {
+        if (pat->len > 0 && memcmp(s->data + i, pat->data, pat->len) == 0) {
+            count++;
+            if (val_tag(rep) == LJX_TAG_STR) {
+                outlen += ((const String *)unbox_ptr(rep))->len;
+            } else {
+                char buf[128];
+                tostring(rep, buf, sizeof buf);
+                outlen += strlen(buf);
+            }
+            i += pat->len > 0 ? pat->len : 1;
+        } else {
+            outlen++;
+            i++;
+        }
+    }
+    outlen += s->len - i;
+    char *out = (char *)ljx_mem_alloc((size_t)outlen + 1);
+    uint64_t off = 0;
+    i = 0;
+    uint32_t done = 0;
+    while (i + pat->len <= s->len && done < maxn) {
+        if (pat->len > 0 && memcmp(s->data + i, pat->data, pat->len) == 0) {
+            done++;
+            if (val_tag(rep) == LJX_TAG_STR) {
+                const String *r = (const String *)unbox_ptr(rep);
+                memcpy(out + off, r->data, r->len);
+                off += r->len;
+            } else {
+                char buf[128];
+                tostring(rep, buf, sizeof buf);
+                size_t l = strlen(buf);
+                memcpy(out + off, buf, l);
+                off += l;
+            }
+            i += pat->len > 0 ? pat->len : 1;
+        } else {
+            out[off++] = s->data[i++];
+        }
+    }
+    memcpy(out + off, s->data + i, s->len - i);
+    outlen = off + (s->len - i);
+    out[outlen] = '\0';
+    String *rs = ljx_str_new(a->L, out, (uint32_t)outlen);
+    ljx_mem_free(out, (size_t)outlen + 1);
+    a->v[0] = box_ptr(LJX_TAG_STR, rs);
+    a->v[1] = box_num((double)done);
+    a->nres = 2;
+    return 0;
+}
+
+/* os.date: fixed subset (format string with %Y %m %d %H %M %S, !UTC when
+ * the format starts with '!'; no locale) */
+static int cf_date(CArgs *a) {
+    const char *fmt = "%c";
+    time_t now = time(NULL);
+    bool utc = false;
+    Value fv = arg(a, 0);
+    if (val_tag(fv) == LJX_TAG_STR) {
+        const String *s = (const String *)unbox_ptr(fv);
+        if (s->len > 0 && s->data[0] == '!') {
+            utc = true;
+            fmt = s->data + 1;
+        } else {
+            fmt = s->data;
+        }
+    }
+    struct tm tmv;
+    if (utc) {
+        gmtime_r(&now, &tmv);
+    } else {
+        localtime_r(&now, &tmv);
+    }
+    char out[128];
+    size_t olen = 0;
+    for (uint32_t i = 0; fmt[i] != '\0' && olen + 16 < sizeof out; i++) {
+        if (fmt[i] != '%') {
+            out[olen++] = fmt[i];
+            continue;
+        }
+        i++;
+        switch (fmt[i]) {
+        case 'Y': olen += (size_t)snprintf(out + olen, sizeof out - olen,
+                     "%d", tmv.tm_year + 1900); break;
+        case 'm': olen += (size_t)snprintf(out + olen, sizeof out - olen,
+                     "%02d", tmv.tm_mon + 1); break;
+        case 'd': olen += (size_t)snprintf(out + olen, sizeof out - olen,
+                     "%02d", tmv.tm_mday); break;
+        case 'H': olen += (size_t)snprintf(out + olen, sizeof out - olen,
+                     "%02d", tmv.tm_hour); break;
+        case 'M': olen += (size_t)snprintf(out + olen, sizeof out - olen,
+                     "%02d", tmv.tm_min); break;
+        case 'S': olen += (size_t)snprintf(out + olen, sizeof out - olen,
+                     "%02d", tmv.tm_sec); break;
+        default: out[olen++] = fmt[i]; break;
+        }
+    }
+    out[olen] = '\0';
+    String *rs = ljx_str_new(a->L, out, (uint32_t)olen);
+    a->v[0] = box_ptr(LJX_TAG_STR, rs);
+    a->nres = 1;
+    return 0;
+}
+
+
 static CFunc *cfnew(lua_State *L, int (*fn)(CArgs *), const char *name) {
     CFunc *cf = (CFunc *)ljx_mem_alloc(sizeof(CFunc));
     cf->g.type = GO_CFUN;
@@ -426,6 +1102,28 @@ void ljx_lib_init(lua_State *L) {
         box_ptr(LJX_TAG_CFUN, cfnew(L, cf_type, "type")));
     ljx_global_set(L, ljx_str_new(L, "pairs", 5),
         box_ptr(LJX_TAG_CFUN, cfnew(L, cf_pairs, "pairs")));
+    ljx_global_set(L, ljx_str_new(L, "ipairs", 6),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_ipairs, "ipairs")));
+    ljx_global_set(L, ljx_str_new(L, "select", 6),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_select, "select")));
+    ljx_global_set(L, ljx_str_new(L, "unpack", 6),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_unpack, "unpack")));
+    ljx_global_set(L, ljx_str_new(L, "error", 5),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_error, "error")));
+    ljx_global_set(L, ljx_str_new(L, "pcall", 5),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_pcall, "pcall")));
+    ljx_global_set(L, ljx_str_new(L, "assert", 6),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_assert, "assert")));
+    ljx_global_set(L, ljx_str_new(L, "rawget", 6),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_rawget, "rawget")));
+    ljx_global_set(L, ljx_str_new(L, "rawset", 6),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_rawset, "rawset")));
+    ljx_global_set(L, ljx_str_new(L, "rawequal", 8),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_rawequal, "rawequal")));
+    ljx_global_set(L, ljx_str_new(L, "setmetatable", 12),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_setmetatable, "setmetatable")));
+    ljx_global_set(L, ljx_str_new(L, "getmetatable", 12),
+        box_ptr(LJX_TAG_CFUN, cfnew(L, cf_getmetatable, "getmetatable")));
 
     reg(L, "math", "sqrt", cf_sqrt);
     reg(L, "math", "floor", cf_floor);
@@ -450,6 +1148,29 @@ void ljx_lib_init(lua_State *L) {
             box_num(3.14159265358979323846));
     }
     reg(L, "string", "format", cf_format);
+    reg(L, "string", "rep", cf_str_rep);
+    reg(L, "string", "sub", cf_str_sub);
+    reg(L, "string", "upper", cf_str_upper);
+    reg(L, "string", "lower", cf_str_lower);
+    reg(L, "string", "len", cf_str_len);
+    reg(L, "string", "byte", cf_str_byte);
+    reg(L, "string", "char", cf_str_char);
+    reg(L, "string", "reverse", cf_str_reverse);
+    reg(L, "string", "find", cf_str_find);
+    reg(L, "string", "gsub", cf_str_gsub);
+
+    reg(L, "table", "insert", cf_tab_insert);
+    reg(L, "table", "remove", cf_tab_remove);
+    reg(L, "table", "concat", cf_tab_concat);
+    reg(L, "table", "getn", cf_tab_getn);
+    reg(L, "table", "sort", cf_tab_sort);
+
+    reg(L, "io", "write", cf_write);
     reg(L, "os", "clock", cf_clock);
     reg(L, "os", "time", cf_time);
+    reg(L, "os", "date", cf_date);
+
+    /* _G: the globals table itself (5.1 idiom for self-reference) */
+    ljx_global_set(L, ljx_str_new(L, "_G", 2),
+                   box_ptr(LJX_TAG_TAB, L->gtab));
 }

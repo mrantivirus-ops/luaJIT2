@@ -60,6 +60,7 @@ int main(int argc, char **argv) {
 
     char *err = NULL;
     Proto *p = ljx_compile(L, src, len, argv[1], &err);
+    ljx_mem_free(src, len + 1); /* the source buffer is dead after parse */
     if (p == NULL) {
         fprintf(stderr, "ljx: %s\n", err ? err : "compile error");
         return 1;

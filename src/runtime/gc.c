@@ -133,8 +133,7 @@ void ljx_gc_collect(lua_State *L) {
     for (uint32_t i = 0; i < L->top; i++) {
         mark(L, &ms, L->stack[i]);
     }
-    for (Upval *uv = L->openupval; uv != NULL;
-         uv = (Upval *)(uintptr_t)uv->g.gnext) {
+    for (Upval *uv = L->openupval; uv != NULL; uv = uv->nextopen) {
         if ((uv->g.flags & 1u) == 0u) {
             uv->g.flags |= 1u;
             if (uv->slot == LJX_UV_CLOSED) { mark(L, &ms, uv->val); }
@@ -143,7 +142,10 @@ void ljx_gc_collect(lua_State *L) {
     mark(L, &ms, L->errval);
 
     /* drain the worklist iteratively; nodes are addressed by index
-     * because marking can grow (and reallocate) the node array */
+     * because marking can grow (and reallocate) the node array.
+     * A finished node is removed by swap-with-top, never by popping:
+     * scanning a node's children pushes new nodes ABOVE it, so the
+     * top slot may hold a fresh child, not this node. */
     while (ms.n > 0) {
         uint32_t ni = ms.n - 1;
         GCobj *o = ms.v[ni].obj;
@@ -161,6 +163,9 @@ void ljx_gc_collect(lua_State *L) {
                 t->meta->g.flags |= 1u;
                 mpush(&ms, (GCobj *)t->meta, 0);
             }
+            /* phase 0's total check may have wrapped past the hash part
+             * when hmask == 0; nothing else to scan here */
+            ms.v[ni] = ms.v[ms.n - 1];
             ms.n--;
         } else if (ms.v[ni].phase == 2) {
             Closure *cl = (Closure *)o;
@@ -195,8 +200,10 @@ void ljx_gc_collect(lua_State *L) {
                     }
                 }
             }
+            ms.v[ni] = ms.v[ms.n - 1];
             ms.n--;
         } else {
+            ms.v[ni] = ms.v[ms.n - 1];
             ms.n--;
         }
     }
@@ -253,15 +260,15 @@ void ljx_gc_collect(lua_State *L) {
 
 /* ---- upvalues ---- */
 
-/* open upvalues are kept singly linked through g.gnext in descending
- * stack-slot order for O(1) close ranges; the chain nodes are Upval
- * objects, so the GCobj* link field is traversed with explicit casts */
+/* open upvalues are kept singly linked through nextopen in descending
+ * stack-slot order for O(1) close ranges; a dedicated field, not g.gnext,
+ * because the sweep chain in GCobj.gnext must stay untouched here */
 Upval *ljx_upval_open(lua_State *L, uint32_t slot) {
     Upval *walk = L->openupval;
     Upval *prev = NULL;
     while (walk != NULL && walk->slot > slot) {
         prev = walk;
-        walk = (Upval *)(uintptr_t)walk->g.gnext;
+        walk = walk->nextopen;
     }
     if (walk != NULL && walk->slot == slot) {
         return walk;
@@ -272,11 +279,11 @@ Upval *ljx_upval_open(lua_State *L, uint32_t slot) {
     uv->g.size = sizeof(Upval);
     uv->slot = slot;
     uv->val = LJX_NIL;
-    uv->g.gnext = (GCobj *)(uintptr_t)walk;
+    uv->nextopen = walk;
     if (prev == NULL) {
         L->openupval = uv;
     } else {
-        prev->g.gnext = (GCobj *)(uintptr_t)uv;
+        prev->nextopen = uv;
     }
     L->bytes += sizeof(Upval);
     return uv;
@@ -289,11 +296,11 @@ void ljx_upval_close(lua_State *L, uint32_t slot) {
             uv->val = L->stack[uv->slot];
         }
         uv->slot = LJX_UV_CLOSED;
-        uv = (Upval *)(uintptr_t)uv->g.gnext;
+        uv = uv->nextopen;
     }
     Upval **pp = &L->openupval;
     while (*pp != NULL && (*pp)->slot == LJX_UV_CLOSED) {
-        *pp = (Upval *)(uintptr_t)(*pp)->g.gnext;
+        *pp = (*pp)->nextopen;
     }
 }
 
@@ -499,8 +506,8 @@ void ljx_tab_set(lua_State *L, Table *t, Value key, Value v) {
             uint32_t na = t->asize == 0 ? 8 : t->asize * 2;
             Value *arr = (Value *)ljx_mem_realloc(t->array,
                 (size_t)na * sizeof(Value));
-            memset(arr + t->asize, 0,
-                (size_t)(na - t->asize) * sizeof(Value));
+            /* NIL is a tagged pattern, not all-zero bits: fill explicitly */
+            for (uint32_t z = t->asize; z < na; z++) { arr[z] = LJX_NIL; }
             t->array = arr;
             t->asize = na;
             /* move the stored entry into the array part */

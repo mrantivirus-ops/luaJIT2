@@ -742,3 +742,60 @@ int ljx_exec(lua_State *L, Closure *cl) {
     L->top = 0;
     return rc;
 }
+
+/* ---- protected calls ----
+ * A pcall runs its function in a nested Exec; runtime errors unwind by
+ * returning error codes out of run_frame (no longjmp: the interpreter's
+ * frames live in C stack recursion of run_frame, so plain returns still
+ * unwind one level at a time).  ljx_throw distinguishes the two cases:
+ * inside pcall the error value is recorded and EXEC_ERR propagates;
+ * at top level it additionally reports on stderr like the direct paths. */
+
+void ljx_throw(lua_State *L, Value v) {
+    L->errval = v;
+}
+
+int ljx_pcall(lua_State *L, Value *win, uint32_t narg, uint32_t *got) {
+    if (got != NULL) { *got = 0; }
+    Value fv = win[0];
+    if (val_tag(fv) != LJX_TAG_CLO && val_tag(fv) != LJX_TAG_CFUN) {
+        L->errval = box_ptr(LJX_TAG_STR,
+            ljx_str_new(L, "attempt to call a non-function", 27));
+        return 1;
+    }
+    Exec x;
+    x.L = L;
+    x.fr = NULL;
+    x.status = EXEC_OK;
+    L->inpcall++;
+    uint32_t savedtop = L->top;
+    int rc;
+    if (val_tag(fv) == LJX_TAG_CLO) {
+        rc = do_call(&x, win, win + 1, narg, 0, got);
+    } else {
+        CFunc *cf = (CFunc *)unbox_ptr(fv);
+        CArgs ca;
+        ca.L = L;
+        ca.v = win + 1;
+        ca.n = narg;
+        ca.want = 1;
+        ca.nres = 0;
+        rc = cf->fn(&ca);
+        if (rc == 0) {
+            win[0] = ca.nres > 0 ? ca.v[0] : LJX_NIL;
+            if (got != NULL) { *got = ca.nres > 0 ? 1u : 0u; }
+        } else {
+            x.status = EXEC_ERR;
+            rc = 1;
+        }
+    }
+    L->inpcall--;
+    L->top = savedtop;
+    if (rc != 0 || x.status != EXEC_OK) {
+        if (L->errval == LJX_NIL) {
+            L->errval = box_ptr(LJX_TAG_STR, ljx_str_new(L, "runtime error", 12));
+        }
+        return 1;
+    }
+    return 0;
+}

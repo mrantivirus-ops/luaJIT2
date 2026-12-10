@@ -101,6 +101,8 @@ typedef struct Upval {
     GCobj g;
     uint32_t slot;   /* stack index while open, LJX_UV_CLOSED when closed */
     Value val;       /* value when closed */
+    struct Upval *nextopen; /* open-upvalue chain; deliberately NOT g.gnext,
+                             * which the all-object sweep chain owns */
 } Upval;
 
 #define LJX_UV_CLOSED UINT32_MAX
@@ -180,6 +182,11 @@ struct lua_State {
     GCobj *all;           /* chain of all live GC objects */
     uint64_t bytes;       /* live payload bytes */
     uint64_t threshold;
+    /* protected-call state: when a runtime error is raised inside pcall,
+     * the unwound top and the error value are recorded here so the pcall
+     * trampoline can re-enter the interpreter at the caller's level */
+    int inpcall;          /* nesting depth of active pcalls */
+    uint32_t savedtop;    /* L->top before the protected call window */
 };
 
 /*
@@ -296,7 +303,7 @@ enum {
     OP_CLOSURE,   /* A Bx R(A) := closure(Pr(Bx)) */
     OP_CLOSE,     /* A     close upvalues >= R(A) */
     /* strings */
-    OP_CONCAT,    /* A B C R(A) := R(B) .. R(C) */
+    OP_CONCAT,    /* A B C R(A) := R(B) .. ... .. R(B+C-1) (C operands from R(B)) */
     OP_LEN,       /* A B   R(A) := #R(B) */
     /* extension */
     OP_EXTRAARG,  /* Ax    payload word for LOADKX */

@@ -122,6 +122,7 @@ static int vcheck(Ver *v, const Proto *p) {
             break;
 
         case OP_CONCAT:
+            /* C is the operand count: R(B)..R(B+C-1) must fit the frame */
             if (a >= fs || c == 0 ||
                 (uint64_t)b + (uint64_t)c - 1 >= fs) { bad = 1; }
             break;
