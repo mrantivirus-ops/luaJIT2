@@ -2,6 +2,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 /* ---------- errors ---------- */
 
@@ -483,7 +484,7 @@ static void comp_emit_pair(FuncState *fs, Exp *e, int reg) {
     cg_patch(fs, j, pt);
 }
 
-static void discharge2reg(FuncState *fs, Exp *e, int reg) {
+static int discharge2reg(FuncState *fs, Exp *e, int reg) {
     switch (e->kind) {
     case EK_NIL: cg_emit(fs, mk_ABC(OP_LOADNIL, (uint32_t)reg, 0, 0)); break;
     case EK_TRUE: cg_emit(fs, mk_ABC(OP_LOADBOOL, (uint32_t)reg, 1, 0)); break;
@@ -501,8 +502,17 @@ static void discharge2reg(FuncState *fs, Exp *e, int reg) {
     case EK_INDEXED: {
         uint32_t t = (uint32_t)e->reg;
         uint32_t key = rk_key_word(e);
-        cg_emit(fs, mk_ABC(OP_GETTABLE, (uint32_t)reg, t, key));
-        break;
+        uint32_t dst = (uint32_t)reg;
+        if (dst == t + 1 && e->rkind != RK_REG && e->op == 1) {
+            /* discharging right above the dead-temp table register:
+             * fold the read into the table register so chained reads
+             * (a.b.c, f.g(...)) keep one live register and call
+             * windows stay contiguous; never fold onto a live local */
+            dst = t;
+            fs->freereg = (uint16_t)(t + 1);
+        }
+        cg_emit(fs, mk_ABC(OP_GETTABLE, dst, t, key));
+        return (int)dst;
     }
     case EK_CALL:
     case EK_VARG:
@@ -518,6 +528,7 @@ static void discharge2reg(FuncState *fs, Exp *e, int reg) {
     case EK_COMP: comp_emit_pair(fs, e, reg); break;
     default: break; /* EK_JMP: no value part */
     }
+    return reg;
 }
 
 /* resolve TESTSET-255 escapes and plain boolean jumps once the value is in reg */
@@ -550,10 +561,11 @@ static void patch_escapes(FuncState *fs, Exp *e, int reg) {
 }
 
 void cg_discharge_reg(FuncState *fs, Exp *e, int reg) {
-    if (e->kind != EK_JMP) { discharge2reg(fs, e, reg); }
-    patch_escapes(fs, e, reg);
+    int dst = reg;
+    if (e->kind != EK_JMP) { dst = discharge2reg(fs, e, reg); }
+    patch_escapes(fs, e, dst);
     e->kind = EK_LOCAL;
-    e->reg = reg;
+    e->reg = dst;
 }
 
 int cg_valreg(const Exp *e) {
@@ -579,9 +591,9 @@ void cg_discharge_anyreg(FuncState *fs, Exp *e) {
         cg_reservereg(fs, 1);
         if (cg_failed(fs)) { return; }
         int r = fs->freereg - 1;
-        discharge2reg(fs, e, r);
+        int dst = discharge2reg(fs, e, r);
         e->kind = EK_LOCAL;
-        e->reg = r;
+        e->reg = dst; /* the fold may place the value lower than r */
         return;
     }
     cg_discharge_nextreg(fs, e);
@@ -691,9 +703,14 @@ void cg_patch_cond(FuncState *fs, int list, int target) {
 
 void cg_index(FuncState *fs, Exp *v, Exp *k) {
     int t = cg_valreg(v);
+    bool temp_table = false;
     if (t < 0) {
         cg_discharge_anyreg(fs, v);
         t = v->reg;
+        /* the table register is a dead temp when it occupies the top of
+         * the register window; a live local stays untouched by the fold
+         * below (recorded through nres, unused by EK_INDEXED) */
+        temp_table = (t >= 0 && (uint32_t)t + 1 == fs->freereg);
     }
     if (k->kind == EK_STR || k->kind == EK_NUM) {
         v->rkind = (k->kind == EK_STR) ? RK_KSTR : RK_KNUM;
@@ -714,6 +731,7 @@ void cg_index(FuncState *fs, Exp *v, Exp *k) {
     }
     v->kind = EK_INDEXED;
     v->reg = t;
+    v->op = temp_table ? 1 : 0; /* 1: table register is a dead temp */
     v->t = v->f = -1;
 }
 
@@ -748,6 +766,7 @@ int cg_call_emit(FuncState *fs, Exp *e, int w, int nargs, bool margs, int nres) 
     e->reg = w;
     e->nres = nres;
     e->op = pc;
+    e->rkidx = nargs; /* arg count for window patching */
     e->t = e->f = -1;
     fs->freereg = (uint16_t)(w + (nres == MULTRET ? 1 : nres));
     return pc;

@@ -217,7 +217,31 @@ static int cf_format(CArgs *a) {
         case 'f': case 'g': case 'e': case 'G': case 'E': {
             if (!arg_num(a, ai, &d)) { return -1; }
             char nb[64];
-            int nl = snprintf(nb, sizeof nb, "%.14g", d);
+            int nl;
+            if (conv == 'f' && sl == 1) {
+                nl = snprintf(nb, sizeof nb, "%f", d);
+            } else if (conv == 'f' && sl == 3 && spec[1] == '.' &&
+                       spec[2] >= '0' && spec[2] <= '9') {
+                /* single-digit precision: one of ten literal formats */
+                switch (spec[2]) {
+                case '0': nl = snprintf(nb, sizeof nb, "%.0f", d); break;
+                case '1': nl = snprintf(nb, sizeof nb, "%.1f", d); break;
+                case '2': nl = snprintf(nb, sizeof nb, "%.2f", d); break;
+                case '3': nl = snprintf(nb, sizeof nb, "%.3f", d); break;
+                case '4': nl = snprintf(nb, sizeof nb, "%.4f", d); break;
+                case '5': nl = snprintf(nb, sizeof nb, "%.5f", d); break;
+                case '6': nl = snprintf(nb, sizeof nb, "%.6f", d); break;
+                case '7': nl = snprintf(nb, sizeof nb, "%.7f", d); break;
+                case '8': nl = snprintf(nb, sizeof nb, "%.8f", d); break;
+                default:  nl = snprintf(nb, sizeof nb, "%.9f", d); break;
+                }
+            } else if (conv == 'g' && sl == 1) {
+                nl = snprintf(nb, sizeof nb, "%g", d);
+            } else if (conv == 'e' && sl == 1) {
+                nl = snprintf(nb, sizeof nb, "%e", d);
+            } else {
+                nl = snprintf(nb, sizeof nb, "%.14g", d);
+            }
             olen += (size_t)nl;
             if (olen < sizeof out) {
                 memcpy(out + olen - (size_t)nl, nb, (size_t)nl);

@@ -47,6 +47,7 @@ typedef struct RItem {
     uint8_t kind;
     uint16_t op;      /* operator token; tokens exceed 8 bits */
     uint8_t multret;
+    uint8_t marg;     /* call's last argument is a multret run */
     uint8_t haskey;    /* RI_TFIELD: key items precede the value */
     uint32_t kidx;     /* RI_TEND: array size hint */
     uint32_t len;      /* RI_TEND: hash size hint */
@@ -501,14 +502,25 @@ static int consume_expr(P *p, FuncState *fs, Rpn *r, Exp *out) {
                 w = cg_valreg(&v[base]);
                 if (w < 0) { perr(p, "internal call window"); return -1; }
             }
-            /* fixed args: only unplaced literals (sugar paths) still discharge */
+            /* fixed args: only unplaced literals (sugar paths) still
+             * discharge; each arg is then compacted into its expected
+             * slot w+1+j when a chained index left the value higher
+             * (the intervening register is a dead temp) */
             for (int j = 0; j < nargs_fixed; j++) {
                 Exp *arg = &v[base + 1 + j];
                 if (cg_valreg(arg) < 0) {
                     cg_discharge_nextreg(fs, arg);
                     if (cg_failed(fs)) { return -1; }
                 }
+                int ar = cg_valreg(arg);
+                int want_slot = w + 1 + j + (meth ? 1 : 0);
+                if (ar >= 0 && ar > want_slot) {
+                    cg_emit(fs, mk_ABC(OP_MOVE, (uint32_t)want_slot,
+                                        (uint32_t)ar, 0));
+                }
             }
+            fs->freereg = (uint16_t)(w + 1 +
+                (meth ? nargs_fixed + 1 : nargs_fixed));
             if (meth) {
                 String *st = ljx_str_new(p->L, it->str, it->len);
                 if (st == NULL) { perr(p, "out of memory"); return -1; }
@@ -769,6 +781,7 @@ static int build_expr(Builder *b) {
                     if (top->method) { it->str = top->name; it->len = top->namelen; }
                     it->nargs = (uint32_t)top->nargs;
                     it->multret = (uint8_t)last_multret;
+                    it->marg = (uint8_t)last_multret;
                     b->pos++;
                     continue;
                 }

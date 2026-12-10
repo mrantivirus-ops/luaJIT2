@@ -25,98 +25,184 @@ static void *gc_alloc(lua_State *L, size_t n) {
     return o;
 }
 
-/* every GC allocation lands here after the object's size is known */
+/* every GC allocation lands here after the object's size is known;
+ * the object is not yet referenced from any root, so it is marked
+ * live across the triggered collection (HPCS: allocation contracts) */
 static void gc_account(lua_State *L, GCobj *o, uint32_t size) {
     o->size = size;
     L->bytes += size;
     if (L->bytes > L->threshold) {
+        o->flags |= 1u;
         ljx_gc_collect(L);
+        o->flags &= (uint32_t)~1u;
     }
 }
 
-/* ---- marking ---- */
+/* ---- marking ----
+ * Explicit worklist instead of recursion: deep object graphs (long
+ * linked structures, deep trees) must not overflow the C stack
+ * during collection (LJX-ARCH-001 13.5). */
 
-static void mark_value(lua_State *L, Value v);
+typedef struct MarkNode {
+    GCobj *obj;
+    uint32_t phase; /* 0: pre-scan, 1: post-scan (children done) */
+    uint32_t next_idx;
+} MarkNode;
 
-static void mark_table(lua_State *L, Table *t) {
-    if (t == NULL || (t->g.flags & 1u) != 0u) { return; }
-    t->g.flags |= 1u;
-    for (uint32_t i = 0; i < t->asize; i++) {
-        mark_value(L, t->array[i]);
+typedef struct MarkStack {
+    MarkNode *v;
+    uint32_t n;
+    uint32_t cap;
+} MarkStack;
+
+static int mpush(MarkStack *ms, GCobj *o, uint32_t phase) {
+    if (ms->n == ms->cap) {
+        uint32_t nc = ms->cap ? ms->cap * 2 : 256;
+        MarkNode *nv = (MarkNode *)ljx_mem_realloc(ms->v,
+            (size_t)nc * sizeof(MarkNode));
+        ms->v = nv;
+        ms->cap = nc;
     }
-    for (uint32_t i = 0; t->hmask != 0 && i <= t->hmask; i++) {
-        if (t->ctrl[i] != 0) {
-            mark_value(L, t->hkeys[i]);
-            mark_value(L, t->hvals[i]);
+    ms->v[ms->n].obj = o;
+    ms->v[ms->n].phase = phase;
+    ms->v[ms->n].next_idx = 0;
+    ms->n++;
+    return 0;
+}
+
+static void mark(lua_State *L, MarkStack *ms, Value v);
+
+/* returns the scan position for the next call; the node array may be
+ * reallocated during the scan, so no pointers into it are held */
+static uint32_t mark_table_children(lua_State *L, MarkStack *ms, Table *t,
+                                    uint32_t idx) {
+    (void)L;
+    while (idx < t->asize) {
+        Value av = t->array[idx];
+        idx++;
+        mark(L, ms, av);
+    }
+    if (t->hmask == 0) { return idx; }
+    uint32_t hi = idx - t->asize;
+    while (hi <= t->hmask) {
+        if (t->ctrl[hi] != 0) {
+            mark(L, ms, t->hkeys[hi]);
+            mark(L, ms, t->hvals[hi]);
         }
+        hi++;
+        idx = t->asize + hi;
     }
-    if (t->meta != NULL) { mark_table(L, t->meta); }
+    return idx;
 }
 
-static void mark_proto(lua_State *L, Proto *p) {
-    if (p == NULL || (p->g.flags & 1u) != 0u) { return; }
-    p->g.flags |= 1u;
-    for (uint32_t i = 0; i < p->nconst; i++) {
-        mark_value(L, p->consts[i]);
-    }
-    for (uint32_t i = 0; i < p->nprotos; i++) {
-        mark_proto(L, p->protos[i]);
-    }
-    for (uint32_t i = 0; i < p->nlocs; i++) {
-        mark_value(L, box_ptr(LJX_TAG_STR, p->locs[i].name));
-    }
-}
-
-static void mark_closure(lua_State *L, Closure *cl) {
-    if ((cl->g.flags & 1u) != 0u) { return; }
-    cl->g.flags |= 1u;
-    mark_proto(L, cl->p);
-    for (uint32_t i = 0; i < cl->nupvals; i++) {
-        Upval *uv = cl->upvals[i];
-        if (uv != NULL) {
-            if ((uv->g.flags & 1u) == 0u) {
-                uv->g.flags |= 1u;
-                if (uv->slot == LJX_UV_CLOSED) {
-                    mark_value(L, uv->val);
-                }
-            }
-        }
-    }
-}
-
-static void mark_value(lua_State *L, Value v) {
+static void mark(lua_State *L, MarkStack *ms, Value v) {
+    (void)L;
     switch (val_tag(v)) {
     case LJX_TAG_STR:
         ((GCobj *)unbox_ptr(v))->flags |= 1u;
         break;
     case LJX_TAG_TAB:
-        mark_table(L, (Table *)unbox_ptr(v));
-        break;
     case LJX_TAG_CLO:
-        mark_closure(L, (Closure *)unbox_ptr(v));
+    case LJX_TAG_CFUN: {
+        GCobj *o = (GCobj *)unbox_ptr(v);
+        if ((o->flags & 1u) == 0u) {
+            o->flags |= 1u;
+            if (o->type == GO_TAB) {
+                mpush(ms, o, 0);
+            } else if (o->type == GO_CLO) {
+                mpush(ms, o, 2);
+            }
+        }
         break;
-    case LJX_TAG_CFUN:
-        ((GCobj *)unbox_ptr(v))->flags |= 1u;
-        break;
+    }
     default:
         break;
     }
 }
 
+/* phase codes: 0 = table scan (idx tracks progress), 2 = closure */
+
 void ljx_gc_collect(lua_State *L) {
-    /* roots: globals, whole value stack (frames bound it), open upvalues,
-     * and the error value */
-    mark_table(L, L->gtab);
+    MarkStack ms;
+    ms.v = NULL;
+    ms.n = 0;
+    ms.cap = 0;
+    /* roots: globals, whole value stack (frames bound it), open
+     * upvalues, and the error value */
+    mark(L, &ms, box_ptr(LJX_TAG_TAB, L->gtab));
     for (uint32_t i = 0; i < L->top; i++) {
-        mark_value(L, L->stack[i]);
+        mark(L, &ms, L->stack[i]);
     }
-    for (Upval *uv = L->openupval; uv != NULL; uv = (Upval *)(uintptr_t)uv->g.gnext) {
+    for (Upval *uv = L->openupval; uv != NULL;
+         uv = (Upval *)(uintptr_t)uv->g.gnext) {
         if ((uv->g.flags & 1u) == 0u) {
             uv->g.flags |= 1u;
-            if (uv->slot == LJX_UV_CLOSED) { mark_value(L, uv->val); }
+            if (uv->slot == LJX_UV_CLOSED) { mark(L, &ms, uv->val); }
         }
     }
-    mark_value(L, L->errval);
+    mark(L, &ms, L->errval);
+
+    /* drain the worklist iteratively; nodes are addressed by index
+     * because marking can grow (and reallocate) the node array */
+    while (ms.n > 0) {
+        uint32_t ni = ms.n - 1;
+        GCobj *o = ms.v[ni].obj;
+        if (ms.v[ni].phase == 0) {
+            Table *t = (Table *)o;
+            uint32_t done = mark_table_children(L, &ms, t,
+                                                ms.v[ni].next_idx);
+            /* index addressing: ms.v may have been reallocated above */
+            ms.v[ni].next_idx = done;
+            uint32_t total = t->asize + (t->hmask != 0u ? t->hmask + 1u : 0u);
+            if (done < total) {
+                continue; /* more to scan: keep the node */
+            }
+            if (t->meta != NULL && (t->meta->g.flags & 1u) == 0u) {
+                t->meta->g.flags |= 1u;
+                mpush(&ms, (GCobj *)t->meta, 0);
+            }
+            ms.n--;
+        } else if (ms.v[ni].phase == 2) {
+            Closure *cl = (Closure *)o;
+            /* proto: consts and child protos */
+            Proto *pp = (Proto *)(uintptr_t)cl->p;
+            if ((pp->g.flags & 1u) == 0u) {
+                pp->g.flags |= 1u;
+                for (uint32_t i = 0; i < pp->nconst; i++) {
+                    mark(L, &ms, pp->consts[i]);
+                }
+                for (uint32_t i = 0; i < pp->nprotos; i++) {
+                    Proto *cp = (Proto *)(uintptr_t)pp->protos[i];
+                    if ((cp->g.flags & 1u) == 0u) {
+                        cp->g.flags |= 1u;
+                        for (uint32_t j = 0; j < cp->nconst; j++) {
+                            mark(L, &ms, cp->consts[j]);
+                        }
+                        /* note: deeper protos reached only through live
+                         * closures; the closure chain covers them */
+                    }
+                }
+                for (uint32_t i = 0; i < pp->nlocs; i++) {
+                    mark(L, &ms, box_ptr(LJX_TAG_STR, pp->locs[i].name));
+                }
+            }
+            for (uint32_t i = 0; i < cl->nupvals; i++) {
+                Upval *uv = cl->upvals[i];
+                if (uv != NULL && (uv->g.flags & 1u) == 0u) {
+                    uv->g.flags |= 1u;
+                    if (uv->slot == LJX_UV_CLOSED) {
+                        mark(L, &ms, uv->val);
+                    }
+                }
+            }
+            ms.n--;
+        } else {
+            ms.n--;
+        }
+    }
+    if (ms.v != NULL) {
+        ljx_mem_free(ms.v, (size_t)ms.cap * sizeof(MarkNode));
+    }
 
     /* sweep: unlink dead objects from L->all and free them */
     GCobj **pp = &L->all;

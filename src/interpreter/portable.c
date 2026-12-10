@@ -196,6 +196,7 @@ typedef struct Frame {
     Closure *cl;         /* executing closure */
     const Proto *p;
     Value *base;         /* register window into L->stack */
+    Value *callwin;      /* caller's function slot: results land here */
     uint32_t pc;
     uint32_t topidx;     /* frame-relative top: regs [0..topidx) live */
     uint32_t nret;       /* result count written by the final RETURN */
@@ -211,7 +212,7 @@ typedef struct Exec {
 
 /* execute one proto to completion; results land in win[0..nres) */
 static int run_frame(Exec *x, Closure *cl, Value *win, uint32_t narg,
-                     uint32_t *got);
+                     uint32_t *got, Value *callwin);
 
 /* call any callable value with narg args in win; results back in win.
  * The callee's register window IS win: the function slot is overwritten
@@ -223,10 +224,14 @@ static int do_call(Exec *x, Value *win, Value *args, uint32_t narg,
     if (got != NULL) { *got = 0; }
     if (val_tag(fv) == LJX_TAG_CLO) {
         Closure *cl = (Closure *)unbox_ptr(fv);
-        /* copy the arg run down over the function slot so callee base
-         * == win (the run may start above a+1 when temps were dead) */
-        for (uint32_t k = 0; k < narg; k++) { win[k] = args[k]; }
-        return run_frame(x, cl, win, narg, got);
+        /* the callee frame starts ABOVE the function slot: the caller's
+         * register holding the closure is never overlaid, so open
+         * upvalues pointing at it stay valid (LJX-ARCH-001 14.1); the
+         * argument run may sit higher when dead temps intervened */
+        if (args != win + 1 && narg > 0) {
+            for (uint32_t k = 0; k < narg; k++) { win[k + 1] = args[k]; }
+        }
+        return run_frame(x, cl, win + 1, narg, got, win);
     }
     if (val_tag(fv) == LJX_TAG_CFUN) {
         CFunc *cf = (CFunc *)unbox_ptr(fv);
@@ -263,11 +268,10 @@ static int vm_call(Exec *x, Frame *fr, Value *base, uint32_t a, uint32_t b,
     Value *args;
     uint32_t narg;
     if (b == 0) {
-        /* arguments: the multret result run mrstart..topidx-1; dead
-         * temps between the call slot and the run start are skipped */
-        uint32_t st = fr->mrstart > (a + 1) ? fr->mrstart : (a + 1);
-        narg = (fr->topidx > st) ? (fr->topidx - st) : 0;
-        args = base + st;
+        /* arguments run from a+1 to the frame top: fixed args then the
+         * multret results, contiguous by the compiler's patchbase */
+        narg = (fr->topidx > (a + 1)) ? (fr->topidx - a - 1) : 0;
+        args = win + 1;
     } else {
         narg = b - 1;
         args = win + 1;
@@ -280,10 +284,13 @@ static int vm_call(Exec *x, Frame *fr, Value *base, uint32_t a, uint32_t b,
     }
     if (c == 0) {
         /* multret: results occupy the run starting at the call slot */
-        fr->topidx = win - base + (got > 0 ? got : 0);
+        fr->topidx = (uint32_t)(win - base) + (got > 0 ? got : 0);
         fr->mrstart = (uint32_t)(win - base);
     } else {
-        fr->topidx = fr->topidx > (a + want) ? fr->topidx : (a + want);
+        /* fixed-result call: the multret window is consumed; the frame
+         * top returns to the compiler's register window */
+        fr->topidx = fr->p->framesize;
+        fr->mrstart = 0;
     }
     return 0;
 }
@@ -291,7 +298,7 @@ static int vm_call(Exec *x, Frame *fr, Value *base, uint32_t a, uint32_t b,
 /* ---- interpreter core ---- */
 
 static int run_frame(Exec *x, Closure *cl, Value *win, uint32_t narg,
-                     uint32_t *got) {
+                     uint32_t *got, Value *callwin) {
     lua_State *L = x->L;
     const Proto *p = cl->p;
     if ((uint64_t)(L->top) + p->framesize > L->stacksize) {
@@ -305,6 +312,7 @@ static int run_frame(Exec *x, Closure *cl, Value *win, uint32_t narg,
     f.cl = cl;
     f.p = p;
     f.base = base;
+    f.callwin = callwin;
     f.pc = 0;
     f.topidx = p->framesize;
     f.nret = 0;
@@ -570,6 +578,11 @@ static int run_frame(Exec *x, Closure *cl, Value *win, uint32_t narg,
         }
         case OP_GETUPVAL: {
             Upval *uv = x->fr->cl->upvals[b];
+            if (uv == NULL) {
+                x->status = EXEC_ERR;
+                fprintf(stderr, "ljx: unbound upvalue\n");
+                break;
+            }
             base[a] = uv->slot == LJX_UV_CLOSED ? uv->val
                                                 : L->stack[uv->slot];
             break;
@@ -588,9 +601,12 @@ static int run_frame(Exec *x, Closure *cl, Value *win, uint32_t narg,
             break;
         }
         case OP_TAILCALL: {
-            /* reuse the frame: shift args down and re-enter */
+            /* reuse the frame: shift args down and re-enter; B == 0
+             * takes the argument run from the frame top like CALL */
             Value *twin = base + a;
-            uint32_t na = (b == 0) ? 0 : (b - 1);
+            uint32_t na;
+            na = (b == 0) ? ((f.topidx > a + 1) ? (f.topidx - a - 1) : 0)
+                          : (b - 1);
             Value fv = twin[0];
             if (val_tag(fv) == LJX_TAG_CFUN) {
                 CFunc *cf = (CFunc *)unbox_ptr(fv);
@@ -603,7 +619,10 @@ static int run_frame(Exec *x, Closure *cl, Value *win, uint32_t narg,
                     x->status = EXEC_ERR;
                     break;
                 }
-                twin[0] = ca.nres > 0 ? win[1] : LJX_NIL;
+                /* results land at the caller's function slot */
+                Value *dst = (f.callwin != NULL) ? f.callwin : twin;
+                dst[0] = ca.nres > 0 ? twin[1] : LJX_NIL;
+                f.nret = (ca.nres > 0) ? 1u : 0u;
                 done = 1; /* behave like RETURN 1 */
                 break;
             }
@@ -630,7 +649,8 @@ static int run_frame(Exec *x, Closure *cl, Value *win, uint32_t narg,
             /* capture into closed cells BEFORE the window is overwritten
              * by the result copy (LJX-ARCH-001 5.5) */
             ljx_upval_close(L, (uint32_t)(base - L->stack));
-            for (uint32_t k = 0; k < n; k++) { base[k] = base[a + k]; }
+            Value *dst = (f.callwin != NULL) ? f.callwin : base;
+            for (uint32_t k = 0; k < n; k++) { dst[k] = base[a + k]; }
             f.nret = n;
             done = 1;
             break;
