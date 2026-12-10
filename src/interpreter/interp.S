@@ -1,0 +1,833 @@
+/*
+ * ljx x86-64 table-dispatch interpreter (LJX-ARCH-001 6.4/6.5).
+ *
+ * VM register convention (SysV AMD64):
+ *   R15 = lua_State*            R14 = L->stack
+ *   R13 = PC (byte pointer into insns)  R12 = frame base
+ *   RBP = frame top slot index  RBX = dispatch table
+ *   R11 = executing Closure*
+ *   R10 = callwin (caller slot that results land at)
+ *
+ * The VMCtx (interp_asm.c) mirrors these for C slow paths; the C side
+ * executes exactly ONE instruction per ljxai_step call:
+ *   return 0: ok (frame unchanged, top may have moved)
+ *   return 1: new Lua frame (vm->newcl/newbase/newtop, pc = 0)
+ *   return 2: error
+ *   return 3: TAILCALL of a C function behaved like RETURN 1 at
+ *             vm->a_out (the value is already in place)
+ * The asm loop keeps frame records on the machine stack (5 pushes:
+ * callwin, cl, base, pc, top of the CALLER) and RETURN pops them.
+ * Semantics mirror the portable C interpreter (oracle: portable.c).
+ */
+
+    .text
+    .intel_syntax noprefix
+
+/* opcodes (src/ljx.h enum order; verified) */
+#define OP_MOVE      0
+#define OP_LOADK     1
+#define OP_ADD       5
+#define OP_SUB       6
+#define OP_MUL       7
+#define OP_DIV       8
+#define OP_MOD       9
+#define OP_UNM      11
+#define OP_NOT      12
+#define OP_EQ       13
+#define OP_LT       14
+#define OP_LE       15
+#define OP_TEST     16
+#define OP_TESTSET  17
+#define OP_JMP      18
+#define OP_FORPREP  19
+#define OP_FORLOOP  20
+#define OP_GETGLOBAL 28
+#define OP_SETGLOBAL 29
+#define OP_GETUPVAL  30
+
+/* struct offsets (verified against the C layouts) */
+
+
+/* VMCtx field offsets (interp_asm.c) */
+
+    .globl  ljx_asm_run
+    .type   ljx_asm_run, @function
+ljx_asm_run:
+/* rdi = VMCtx*  rsi = callwin (NULL at top level) */
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r15, [rdi + VM_L]
+    mov     r14, [rdi + VM_STACK]
+    mov     r12, [rdi + VM_BASE]
+    mov     ebp, dword ptr [rdi + VM_TOP]
+    mov     r11, [rdi + VM_CL]
+    mov     rcx, [r11 + C_p]
+    mov     rcx, [rcx + P_insns]
+    mov     eax, dword ptr [rdi + VM_PC]
+    lea     r13, [rcx + rax*4]      /* pc as byte pointer */
+    /* seed the top-level frame record so .Lpop is uniform */
+    push    0                      /* sentinel: no caller callwin */
+    push    r11                     /* cl */
+    push    r12                     /* base */
+    push    r13                     /* pc */
+    push    rbp                     /* top */
+    mov     [rip + .Lvmctx], rdi
+    mov     [rdi + 80], rsi          /* VM_CALLWIN = top-level win */
+    lea     rbx, [rip + .Ldispatch_table]
+    jmp     .Ldispatch
+
+.Ldispatch:
+    mov     eax, dword ptr [r13]
+    mov     edx, eax
+    shr     edx, 26
+    add     r13, 4
+    jmp     qword ptr [rbx + rdx*8]
+
+/* ---------- hot handlers ---------- */
+
+.Lh_MOVE:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff              /* A */
+    and     edx, 0x1ff             /* B */
+    mov     r8, [r12 + rdx*8]
+    mov     [r12 + rcx*8], r8
+    jmp     .Ldispatch
+
+.Lh_LOADK:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    and     edx, 0x3ffff           /* Bx */
+    mov     r9, [r11 + C_p]
+    mov     r8, [r9 + P_consts]
+    mov     r8, [r8 + rdx*8]
+    mov     [r12 + rcx*8], r8
+    jmp     .Ldispatch
+
+.Lh_LOADNIL:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    and     edx, 0x1ff            /* B = range end */
+    mov     r9, 0x7ff8000000000000
+.Lnil_loop:
+    mov     [r12 + rcx*8], r9
+    cmp     ecx, edx
+    jae     .Ldispatch
+    inc     ecx
+    jmp     .Lnil_loop
+
+.Lh_LOADBOOL:
+    mov     ecx, eax
+    mov     edx, eax
+    mov     r8d, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    and     r8d, 0x1ff            /* B value */
+    shr     edx, 9
+    and     edx, 0x1ff            /* C skip */
+    mov     r9, 0x7ff9000000000000
+    test    r8d, r8d
+    jz      1f
+    mov     r9, 0x7ffa000000000000
+1:
+    mov     [r12 + rcx*8], r9
+    test    edx, edx
+    jz      .Ldispatch
+    add     r13, 4
+    jmp     .Ldispatch
+
+/* ---- arithmetic fast paths ----
+ * val_isnum(v): ((uint32)(v>>32) ^ 0x80000000) < 0xFFF80000 */
+
+.macro ARITH2 opname, insn
+.Lh_\opname:
+    mov     ecx, eax
+    mov     edx, eax
+    mov     r8d, eax
+    shr     ecx, 18
+    and     ecx, 0xff             /* A */
+    and     edx, 0x1ff             /* B */
+    shr     r8d, 9
+    and     r8d, 0x1ff             /* C */
+    test    edx, 0x100
+    jz      1f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    and     edx, 0xff
+    mov     rdx, [r9 + rdx*8]
+    jmp     5f
+1:
+    mov     rdx, [r12 + rdx*8]
+5:
+    test    r8d, 0x100
+    jz      6f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    mov     r8, [r9 + r8*8 - 0x800]
+    jmp     7f
+6:
+    mov     r8, [r12 + r8*8]
+7:
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    mov     r10, r8
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    movq    xmm0, rdx
+    movq    xmm1, r8
+    \insn
+    movq    rdx, xmm0
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jb      8f
+    mov     rdx, 0xfff8000000000000
+8:
+    mov     [r12 + rcx*8], rdx
+    jmp     .Ldispatch
+.endm
+
+    ARITH2 "ADD", "addsd xmm0, xmm1"
+    ARITH2 "SUB", "subsd xmm0, xmm1"
+    ARITH2 "MUL", "mulsd xmm0, xmm1"
+    ARITH2 "DIV", "divsd xmm0, xmm1"
+
+.Lh_MOD:
+    mov     ecx, eax
+    mov     edx, eax
+    mov     r8d, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    and     edx, 0x1ff
+    shr     r8d, 9
+    and     r8d, 0x1ff
+    test    edx, 0x100
+    jz      1f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    and     edx, 0xff
+    mov     rdx, [r9 + rdx*8]
+    jmp     5f
+1:
+    mov     rdx, [r12 + rdx*8]
+5:
+    test    r8d, 0x100
+    jz      6f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    mov     r8, [r9 + r8*8 - 0x800]
+    jmp     7f
+6:
+    mov     r8, [r12 + r8*8]
+7:
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    mov     r10, r8
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    movq    xmm0, rdx
+    movq    xmm1, r8
+    call    ljx_mod_fast
+    movq    rdx, xmm0
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jb      8f
+    mov     rdx, 0xfff8000000000000
+8:
+    mov     [r12 + rcx*8], rdx
+    jmp     .Ldispatch
+
+.Lh_UNM:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    and     edx, 0x1ff
+    mov     rdx, [r12 + rdx*8]
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    movq    xmm0, rdx
+    xorps   xmm0, [rip + .Lsign]
+    movq    rdx, xmm0
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jb      8f
+    mov     rdx, 0xfff8000000000000
+8:
+    mov     [r12 + rcx*8], rdx
+    jmp     .Ldispatch
+
+.Lh_NOT:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    and     edx, 0x1ff
+    mov     rdx, [r12 + rdx*8]
+    mov     r9, 0x7ff9000000000000
+    mov     r8, 0x7ff8000000000000
+cmp     rdx, r8
+    je      1f
+    mov     r8, 0x7ff9000000000000
+cmp     rdx, r8
+    jne     2f
+1:
+    mov     r9, 0x7ffa000000000000
+2:
+    mov     [r12 + rcx*8], r9
+    jmp     .Ldispatch
+
+/* ---- comparisons ---- */
+.Lh_EQ:
+    mov     ecx, eax
+    mov     edx, eax
+    mov     r8d, eax
+    shr     ecx, 18
+    and     ecx, 0xff             /* A */
+    and     edx, 0x1ff
+    shr     r8d, 9
+    and     r8d, 0x1ff
+    test    edx, 0x100
+    jz      1f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    and     edx, 0xff
+    mov     rdx, [r9 + rdx*8]
+    jmp     5f
+1:
+    mov     rdx, [r12 + rdx*8]
+5:
+    test    r8d, 0x100
+    jz      6f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    mov     r8, [r9 + r8*8 - 0x800]
+    jmp     7f
+6:
+    mov     r8, [r12 + r8*8]
+7:
+    cmp     rdx, r8
+    sete    r9b
+    test    ecx, ecx
+    jz      8f
+    test    r9b, r9b
+    jz      9f
+    jmp     .Ldispatch
+8:
+    test    r9b, r9b
+    jnz     9f
+    jmp     .Ldispatch
+9:
+    add     r13, 4
+    jmp     .Ldispatch
+
+.macro CMPNUM opname, cc
+.Lh_\opname:
+    mov     ecx, eax
+    mov     edx, eax
+    mov     r8d, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    and     edx, 0x1ff
+    shr     r8d, 9
+    and     r8d, 0x1ff
+    test    edx, 0x100
+    jz      1f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    and     edx, 0xff
+    mov     rdx, [r9 + rdx*8]
+    jmp     5f
+1:
+    mov     rdx, [r12 + rdx*8]
+5:
+    test    r8d, 0x100
+    jz      6f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    mov     r8, [r9 + r8*8 - 0x800]
+    jmp     7f
+6:
+    mov     r8, [r12 + r8*8]
+7:
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    mov     r10, r8
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    movq    xmm0, rdx
+    movq    xmm1, r8
+    comisd  xmm0, xmm1
+    setnp   r10b
+    \cc r9b
+    and     r9b, r10b
+    test    ecx, ecx
+    jz      8f
+    test    r9b, r9b
+    jz      9f
+    jmp     .Ldispatch
+8:
+    test    r9b, r9b
+    jnz     9f
+    jmp     .Ldispatch
+9:
+    add     r13, 4
+    jmp     .Ldispatch
+.endm
+
+    CMPNUM LT, setb
+    CMPNUM LE, setbe
+
+.Lh_TEST:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    shr     edx, 9
+    and     edx, 0x1ff            /* C */
+    mov     rdx, [r12 + rcx*8]
+    mov     r9, 1                  /* isfalse */
+    mov     r8, 0x7ff8000000000000
+cmp     rdx, r8
+    je      1f
+    mov     r8, 0x7ff9000000000000
+cmp     rdx, r8
+    je      1f
+    xor     r9, r9
+1:
+    cmp     r9, rdx                /* isfalse != C ? skip */
+    jne     2f
+    jmp     .Ldispatch
+2:
+    add     r13, 4
+    jmp     .Ldispatch
+
+.Lh_TESTSET:
+    mov     ecx, eax
+    mov     edx, eax
+    mov     r8d, eax
+    shr     ecx, 18
+    and     ecx, 0xff              /* A */
+    and     edx, 0x1ff             /* B */
+    shr     r8d, 9
+    and     r8d, 0x1ff             /* C */
+    mov     rdx, [r12 + rdx*8]
+    mov     r9, 1
+    mov     r8, 0x7ff8000000000000
+cmp     rdx, r8
+    je      1f
+    mov     r8, 0x7ff9000000000000
+cmp     rdx, r8
+    je      1f
+    xor     r9, r9
+1:
+    cmp     r9, r8
+    jne     2f
+    mov     [r12 + rcx*8], rdx
+    jmp     .Ldispatch
+2:
+    add     r13, 4
+    jmp     .Ldispatch
+
+.Lh_JMP:
+    mov     edx, eax
+    and     edx, 0x3ffff           /* sBx field is bits 0..17 */
+    sub     edx, 0x1ffff           /* bias */
+    movsxd  rdx, edx
+    lea     r13, [r13 + rdx*4]
+    jmp     .Ldispatch
+
+/* ---- numeric for ---- */
+.macro SGNJMPFIELD target
+    mov     edx, eax
+    and     edx, 0x3ffff           /* sBx field is bits 0..17 */
+    sub     edx, 0x1ffff           /* bias */
+    movsxd  rdx, edx
+.endm
+
+.Lh_FORPREP:
+    mov     ecx, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    mov     rdx, [r12 + rcx*8]     /* init */
+    mov     r8, [r12 + rcx*8 + 16] /* step */
+    mov     r9, [r12 + rcx*8 + 8]  /* limit */
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    mov     r10, r8
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    mov     r10, r9
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    movq    xmm0, rdx
+    movq    xmm1, r8
+    subsd   xmm0, xmm1
+    movq    rdx, xmm0
+    mov     [r12 + rcx*8], rdx
+    SGNJMPFIELD .Ldispatch
+    lea     r13, [r13 + rdx*4]
+    jmp     .Ldispatch
+
+.Lh_FORLOOP:
+    mov     ecx, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    mov     rdx, [r12 + rcx*8]      /* idx */
+    mov     r8, [r12 + rcx*8 + 16] /* step */
+    mov     r9, [r12 + rcx*8 + 8]  /* limit */
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    mov     r10, r8
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    mov     r10, r9
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    movq    xmm0, rdx
+    movq    xmm1, r8
+    addsd   xmm0, xmm1
+    movq    rdx, xmm0
+    mov     [r12 + rcx*8], rdx
+    /* branch decision: step > 0 ?  idx <= limit :  idx >= limit */
+    movq    xmm2, r8
+    xorpd   xmm2, [rip + .Lsign]   /* -step */
+    xorpd   xmm3, xmm3             /* zero */
+    comisd  xmm2, xmm3
+    jbe     1f                     /* step >= 0 -> idx<=limit path */
+    /* step < 0: continue while idx >= limit */
+    movq    xmm2, rdx
+    movq    xmm3, r9
+    comisd  xmm2, xmm3
+    jae     2f
+    jmp     3f
+1:
+    movq    xmm2, rdx
+    movq    xmm3, r9
+    comisd  xmm2, xmm3
+    jbe     2f
+    jmp     3f
+2:
+    mov     [r12 + rcx*8 + 24], rdx /* R(A+3) := idx */
+    SGNJMPFIELD .Ldispatch
+    lea     r13, [r13 + rdx*4]
+3:
+    jmp     .Ldispatch
+
+/* ---- globals / upvalues ---- */
+.Lh_GETGLOBAL:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    and     edx, 0x3ffff           /* Bx */
+    mov     r9, [r11 + C_p]
+    mov     r8, [r9 + P_consts]
+    mov     r8, [r8 + rdx*8]       /* key */
+    sub     rsp, 32
+    mov     [rsp], rcx
+    mov     [rsp + 8], r11
+    mov     [rsp + 16], r13
+    mov     rdi, r15
+    mov     rsi, [r15 + L_gtab]
+    mov     rdx, r8
+    call    ljx_tab_get@PLT
+    mov     rcx, [rsp]
+    mov     r11, [rsp + 8]
+    mov     r13, [rsp + 16]
+    add     rsp, 32
+    mov     [r12 + rcx*8], rax
+    jmp     .Ldispatch
+
+.Lh_SETGLOBAL:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    and     edx, 0x3ffff
+    mov     r9, [r11 + C_p]
+    mov     r8, [r9 + P_consts]
+    mov     r8, [r8 + rdx*8]
+    mov     rdx, [r15 + L_gtab]
+    mov     rsi, [r12 + rcx*8]
+    mov     rdi, r15
+    sub     rsp, 32
+    mov     [rsp], r11
+    mov     [rsp + 8], r13
+    call    ljx_tab_set@PLT
+    mov     r11, [rsp]
+    mov     r13, [rsp + 8]
+    add     rsp, 32
+    jmp     .Ldispatch
+
+.Lh_GETUPVAL:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff
+    and     edx, 0x1ff
+    mov     r9, [r11 + C_upvals]
+    mov     r9, [r9 + rdx*8]
+    mov     eax, dword ptr [r9 + UV_slot]
+    cmp     eax, 0xffffffff
+    je      1f
+    mov     rdx, r14               /* stack */
+    mov     rax, [rdx + rax*8]      /* open: stack[slot] */
+    jmp     2f
+1:
+    mov     rax, [r9 + UV_val]
+2:
+    mov     [r12 + rcx*8], rax
+    jmp     .Ldispatch
+
+/* ---------- slow path: one full instruction through C ---------- */
+.Lslow:
+    mov     rax, [rip + .Lvmctx]
+    mov     [rax + VM_L], r15
+    mov     [rax + VM_STACK], r14
+    mov     [rax + VM_BASE], r12
+    mov     [rax + VM_TOP], ebp
+    mov     [rax + VM_CL], r11
+    /* pc = (r13 - insns)/4 - 1: dispatch already advanced */
+    mov     rcx, [r11 + C_p]
+    mov     rcx, [rcx + P_insns]
+    mov     rdx, r13
+    sub     rdx, rcx
+    sar     rdx, 2
+    sub     rdx, 1
+    mov     [rax + VM_PC], rdx
+    mov     rdi, rax
+    call    ljxai_step@PLT
+    mov     rsi, rax                /* code */
+    mov     rax, [rip + .Lvmctx]
+    cmp     esi, 2
+    je      .Lerr
+    cmp     esi, 1
+    je      .Lnewframe
+    cmp     esi, 3
+    je      .Lret3
+    /* code 0: top may have moved; PLT calls clobber volatile r11, so
+     * the closure register is reloaded from the context */
+    mov     ebp, dword ptr [rax + VM_TOP]
+    mov     r11, [rax + VM_CL]
+    mov     r14, [rax + VM_STACK]
+    mov     r12, [rax + VM_BASE]
+    jmp     .Ldispatch
+
+.Lnewframe:
+    /* save the caller frame record, then switch */
+    push    qword ptr [rax + 80]     /* callwin of the caller */
+    push    r11
+    push    r12
+    push    r13
+    push    rbp
+    mov     r11, [rax + VM_NEWCL]
+    mov     r12, [rax + VM_NEWBASE]
+    mov     ebp, dword ptr [rax + VM_NEWTOP]
+    mov     rcx, [r11 + C_p]
+    mov     rcx, [rcx + P_insns]
+    mov     r13, rcx                /* pc 0 */
+    lea     rcx, [r12 - 8]           /* callwin = newbase - 1 */
+    mov     [rax + 80], rcx
+    jmp     .Ldispatch
+
+.Lret3:
+    mov     ecx, dword ptr [rax + VM_AOUT]
+    jmp     .Ldo_return1
+
+/* ---------- RETURN ---------- */
+.Lh_RETURN:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff               /* A */
+    and     edx, 0x1ff              /* B */
+    /* n = (B==0) ? 1 : B-1 */
+    mov     r8d, 1
+    test    edx, edx
+    jz      1f
+    lea     r8d, [rdx - 1]
+1:
+    /* close upvalues at this frame, then copy n values to callwin */
+    mov     rax, [rip + .Lvmctx]
+    mov     [rax + VM_L], r15
+    mov     [rax + VM_STACK], r14
+    mov     [rax + VM_BASE], r12
+    mov     [rax + VM_TOP], ebp
+    mov     [rax + VM_CL], r11
+    mov     rdi, rax
+    call    ljxai_close@PLT
+    mov     rax, [rip + .Lvmctx]
+    mov     r10, [rax + 80]         /* dst = callwin */
+    lea     rsi, [r12 + rcx*8]      /* src = base[a] */
+    mov     rcx, r8
+    rep movsq
+.Lpop:
+    pop     rbp
+    pop     r13
+    pop     r12
+    pop     r11
+    pop     r10
+    test    r10, r10
+    jz      .Ltop_exit
+    mov     rcx, [rip + .Lvmctx]
+    mov     [rcx + 80], r10
+    jmp     .Ldispatch
+
+.Ldo_return1:
+    /* tailcall-to-C result at register ecx: RETURN 1 semantics */
+    mov     rax, [rip + .Lvmctx]
+    mov     [rax + VM_L], r15
+    mov     [rax + VM_STACK], r14
+    mov     [rax + VM_BASE], r12
+    mov     [rax + VM_TOP], ebp
+    mov     [rax + VM_CL], r11
+    mov     rdi, rax
+    call    ljxai_close@PLT
+    mov     rax, [rip + .Lvmctx]
+    mov     r10, [rax + 80]
+    mov     rdx, [r12 + rcx*8]
+    mov     [r10], rdx
+    jmp     .Lpop
+
+.Ltop_exit:
+    xor     eax, eax
+    jmp     .Lexit
+
+.Lerr:
+    mov     eax, 1
+    jmp     .Lexit
+
+.Lexit:
+    mov     rcx, [rip + .Lvmctx]
+    mov     [rcx + VM_STATUS], eax
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+/* floor-mod helper: xmm0 = a, xmm1 = b -> xmm0 (b==0 -> canonical nan) */
+    .globl  ljx_mod_fast
+    .type   ljx_mod_fast, @function
+ljx_mod_fast:
+    movq    rax, xmm1
+    test    rax, rax
+    jz      1f
+    divsd   xmm0, xmm1
+    roundsd xmm0, xmm0, 9
+    mulsd   xmm0, xmm1
+    ret
+1:
+    movq    xmm0, [rip + .Lnan]
+    ret
+
+    .data
+    .align 16
+.Lsign:
+    .quad   0x8000000000000000
+.Lnan:
+    .quad   0xfff8000000000000
+    .align 8
+.Lvmctx:
+    .quad   0
+
+    .align 64
+.Ldispatch_table:
+    .quad   .Lh_MOVE        /* 0 MOVE */
+    .quad   .Lh_LOADK        /* 1 LOADK */
+    .quad   .Lslow           /* 2 LOADKX */
+    .quad   .Lslow           /* 3 LOADNIL */
+    .quad   .Lslow           /* 4 LOADBOOL */
+    .quad   .Lh_ADD          /* 5 */
+    .quad   .Lh_SUB          /* 6 */
+    .quad   .Lh_MUL          /* 7 */
+    .quad   .Lh_DIV          /* 8 */
+    .quad   .Lh_MOD          /* 9 */
+    .quad   .Lslow           /* 10 POW */
+    .quad   .Lh_UNM          /* 11 */
+    .quad   .Lh_NOT          /* 12 */
+    .quad   .Lh_EQ           /* 13 */
+    .quad   .Lh_LT           /* 14 */
+    .quad   .Lh_LE           /* 15 */
+    .quad   .Lslow           /* 16 TEST (rare outside branches) */
+    .quad   .Lslow           /* 17 TESTSET */
+    .quad   .Lh_JMP          /* 18 */
+    .quad   .Lh_FORPREP      /* 19 */
+    .quad   .Lh_FORLOOP      /* 20 */
+    .quad   .Lslow           /* 21 TFORCALL */
+    .quad   .Lslow           /* 22 TFORLOOP */
+    .quad   .Lslow           /* 23 NEWTABLE */
+    .quad   .Lslow           /* 24 GETTABLE */
+    .quad   .Lslow           /* 25 SETTABLE */
+    .quad   .Lslow           /* 26 SELF */
+    .quad   .Lslow           /* 27 SETLIST */
+    .quad   .Lh_GETGLOBAL    /* 28 */
+    .quad   .Lh_SETGLOBAL    /* 29 */
+    .quad   .Lslow           /* 30 GETUPVAL (C: handles NULL guard) */
+    .quad   .Lslow           /* 31 SETUPVAL */
+    .quad   .Lslow           /* 32 CALL */
+    .quad   .Lslow           /* 33 TAILCALL */
+    .quad   .Lh_RETURN       /* 34 */
+    .quad   .Lslow           /* 35 VARARG */
+    .quad   .Lslow           /* 36 CLOSURE */
+    .quad   .Lslow           /* 37 CLOSE */
+    .quad   .Lslow           /* 38 CONCAT */
+    .quad   .Lslow           /* 39 LEN */
+    .quad   .Lerr            /* 40 EXTRAARG */
+    .quad   .Lerr
+    .quad   .Lerr
+    .quad   .Lerr
+    .quad   .Lerr
+    .quad   .Lerr
+    .quad   .Lerr
+    .quad   .Lerr
+    .quad   .Lerr

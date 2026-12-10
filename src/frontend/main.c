@@ -1,5 +1,6 @@
 #include "ljx.h"
 #include "vm.h"
+#include "interpreter/interp_asm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,7 +72,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     Closure *cl = ljx_closure_new(L, p);
-    int rc = ljx_exec(L, cl);
+    int rc;
+    if (argc >= 3 && strcmp(argv[2], "--asm") == 0) {
+        rc = ljx_exec_asm(L, cl);  /* x86-64 table-dispatch tier */
+    } else {
+        rc = ljx_exec(L, cl);     /* portable C23 switch tier */
+    }
     fflush(stdout);
     return rc;
 }
