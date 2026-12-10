@@ -5,23 +5,26 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <string.h>
 
 /*
- * NaN-boxed value: bits 63..48 hold the tag for non-numbers; numbers use any
- * pattern whose high dword, after xor with 0x80000000, stays below 0xFFF10000.
- * Tag range is 0x7FF1..0x7FFF; 0x7FF0 (positive inf / low-mantissa NaNs)
- * remains a number.  Hardware SSE NaN results are the negative canonical
- * 0xFFF8000000000000 which is a number; every producer that could yield a
- * positive-qNaN-pattern double must canonicalize via val_canon().
+ * NaN-boxed value: non-numbers carry a tag in bits 63..48; all tags are
+ * quiet-NaN prefixes (mantissa MSB set), so an FP move of a tagged word can
+ * never raise invalid.  Numbers use any pattern whose high dword, after xor
+ * with 0x80000000, stays below 0xFFF80000: that includes every finite double,
+ * the infinities, and signaling-NaN-pattern doubles, which are preserved
+ * bitwise.  Positive-qNaN-pattern doubles (0x7FF8..0x7FFF prefixes) collide
+ * with the tag range and are canonicalized via val_canon(); hardware SSE NaN
+ * results are the negative canonical 0xFFF8000000000000, which is a number.
  */
-#define LJX_TAG_NIL   0x7ff1u
-#define LJX_TAG_FALSE 0x7ff2u
-#define LJX_TAG_TRUE  0x7ff3u
-#define LJX_TAG_STR   0x7ff4u
-#define LJX_TAG_TAB   0x7ff5u
-#define LJX_TAG_CLO   0x7ff6u
-#define LJX_TAG_CFUN  0x7ff7u
-#define LJX_TAG_LUD   0x7ff8u
+#define LJX_TAG_NIL   0x7ff8u
+#define LJX_TAG_FALSE 0x7ff9u
+#define LJX_TAG_TRUE  0x7ffau
+#define LJX_TAG_STR   0x7ffbu
+#define LJX_TAG_TAB   0x7ffcu
+#define LJX_TAG_CLO   0x7ffdu
+#define LJX_TAG_CFUN  0x7ffe
+#define LJX_TAG_LUD   0x7fffu
 
 #define LJX_NIL   ((uint64_t)LJX_TAG_NIL << 48)
 #define LJX_FALSE ((uint64_t)LJX_TAG_FALSE << 48)
@@ -32,12 +35,12 @@ typedef uint64_t Value;
 
 static inline uint32_t val_tag(Value v) { return (uint32_t)(v >> 48); }
 static inline bool val_isnum(Value v) {
-    return ((uint32_t)(v >> 32) ^ 0x80000000u) < 0xFFF10000u;
+    return ((uint32_t)(v >> 32) ^ 0x80000000u) < 0xFFF80000u;
 }
 static inline Value val_canon(Value v) {
     /* map any NaN-pattern that collides with the tag range to canonical -nan */
     uint32_t u = (uint32_t)(v >> 32) ^ 0x80000000u;
-    if (u >= 0xFFF10000u) { return LJX_NANCANON; }
+    if (u >= 0xFFF80000u) { return LJX_NANCANON; }
     return v;
 }
 static inline Value box_ptr(uint32_t tag16, const void *p) {
@@ -47,6 +50,16 @@ static inline void *unbox_ptr(Value v) {
     return (void *)(uintptr_t)(v & 0x0000ffffffffffffULL);
 }
 static inline bool val_isfalse(Value v) { return v == LJX_NIL || v == LJX_FALSE; }
+static inline double val_num(Value v) {
+    double d;
+    memcpy(&d, &v, sizeof d);
+    return d;
+}
+static inline Value box_num(double d) {
+    Value v;
+    memcpy(&v, &d, sizeof v);
+    return val_canon(v);
+}
 
 /* GC object types */
 enum {
@@ -70,29 +83,27 @@ typedef struct String {
     char *data;         /* len bytes, NUL-terminated for C interop */
 } String;
 
-typedef struct Slot {
-    Value key;
-    Value val;
-} Slot;
-
 typedef struct Table {
     GCobj g;
     uint64_t epoch;      /* bumped on any storage (re)allocation; used by ICs */
-    struct Table *meta;  /* metatable or NULL */
     uint32_t asize;      /* array part slots */
     uint32_t hmask;      /* hash part size - 1 (power of two) */
     uint32_t used;       /* live entries in hash part */
     uint32_t pad_;
     Value *array;        /* asize slots or NULL */
     uint8_t *ctrl;       /* hmask+1 control bytes */
-    Slot *slots;         /* hmask+1 slots */
+    Value *hkeys;        /* hmask+1 hash keys (separated from values) */
+    Value *hvals;        /* hmask+1 hash values */
+    struct Table *meta;  /* metatable or NULL (cold) */
 } Table;
 
 typedef struct Upval {
     GCobj g;
-    Value *slot;   /* stack slot while open, NULL when closed */
-    Value val;     /* value when closed */
+    uint32_t slot;   /* stack index while open, LJX_UV_CLOSED when closed */
+    Value val;       /* value when closed */
 } Upval;
+
+#define LJX_UV_CLOSED UINT32_MAX
 
 typedef struct Proto Proto;
 typedef struct Closure Closure;
@@ -101,6 +112,13 @@ typedef struct UpvalDesc {
     uint8_t instack; /* 1: capture register idx of enclosing frame */
     uint8_t idx;
 } UpvalDesc;
+
+/* debug info: a local's live range, for tracebacks and debug APIs */
+typedef struct LocInfo {
+    String *name;     /* interned; owned by the intern table */
+    uint32_t startpc;
+    uint32_t endpc;
+} LocInfo;
 
 struct Proto {
     GCobj g;
@@ -116,9 +134,9 @@ struct Proto {
     uint16_t framesize;
     uint8_t nparams;
     uint8_t flags;      /* PF_VARARG */
-    uint32_t nameref;   /* index of name string in consts, or UINT32_MAX */
-    /* compiler-only capacities (unused after finalize) */
-    uint32_t cap_ins, cap_k, cap_pr, cap_uv;
+    String *dbgname;    /* function name when named, or NULL (anonymous) */
+    LocInfo *locs;      /* debug local ranges, nlocs entries */
+    uint32_t nlocs;
 };
 
 #define PF_VARARG 1u
@@ -139,11 +157,11 @@ typedef struct CFunc {
 typedef struct lua_State {
     Value *stack;
     uint32_t stacksize;   /* in slots */
-    Value *top;           /* first free slot */
-    Value *base;          /* current frame register base (for C helpers) */
+    uint32_t top;         /* first free slot index */
+    uint32_t base;        /* current frame register base index (for C helpers) */
     Table *gtab;
     Value errval;
-    Upval *openupval;     /* list sorted by slot address descending */
+    Upval *openupval;     /* open upvalues, ordered by stack index descending */
     void *strtab;         /* string intern table; owned by runtime/strtab.c */
     /* GC state */
     GCobj *all;           /* chain of all live GC objects */
@@ -240,8 +258,8 @@ enum {
     OP_FORLOOP,  /* A sBx R(A) += R(A+2); if in range { R(A+3) := R(A);
                   *         pc += sBx (to body) } */
     OP_TFORCALL, /* A C   R(A+3)..R(A+2+C) := R(A)(R(A+1), R(A+2)) */
-    OP_TFORLOOP, /* A sBx if R(A+3) ~= nil { R(A+2) := R(A+3);
-                  *         pc += sBx (to body) } */
+    OP_TFORLOOP, /* A sBx if R(A+3) == nil { pc += sBx (to exit) } else
+                  *         { R(A+2) := R(A+3); fall through to body } */
     /* tables */
     OP_NEWTABLE, /* A B C R(A) := {} with B array / C hash size hints */
     OP_GETTABLE, /* A B C R(A) := R(B)[RK(C)] */
@@ -278,7 +296,10 @@ enum {
 /* ---- memory subsystem (memory/mem.c) ---- */
 void *ljx_mem_alloc(size_t n);            /* zeroed */
 void *ljx_mem_realloc(void *p, size_t n); /* contents preserved, tail unset */
-void ljx_mem_free(void *p, size_t n);
+/* deallocation accepts a const view: the qualifier describes the caller's
+ * access path, not the allocation; ending a lifetime is allocation policy,
+ * which this interface owns (HPCS 18.4) */
+void ljx_mem_free(const void *p, size_t n);
 
 /* ---- string interning (runtime/strtab.c) ---- */
 String *ljx_str_new(lua_State *L, const char *p, uint32_t len);

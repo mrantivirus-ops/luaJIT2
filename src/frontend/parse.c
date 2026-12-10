@@ -14,10 +14,8 @@ typedef struct P {
     lua_State *L;
     Token *tok;
     int ntok, tokcap;
-    char **strs;        /* owned copies of string literal contents */
-    int nstrs;
-    FuncState *fpool[MAXFS];
-    int nfs;
+    FuncState **fpool;    /* all function states, grown on demand */
+    int nfs, fpoolcap;
     char *err;
 } P;
 
@@ -569,10 +567,6 @@ static int consume_expr(P *p, FuncState *fs, Rpn *r, Exp *out) {
             memset(e, 0, sizeof *e);
             e->t = e->f = -1;
             if (!dead) {
-                if (!(fs->p->flags & PF_VARARG)) {
-                    perr(p, "cannot use '...' outside a vararg function");
-                    return -1;
-                }
                 cg_reservereg(fs, 1);
                 if (cg_failed(fs)) { return -1; }
                 int reg = fs->freereg - 1;
@@ -899,6 +893,10 @@ static int build_expr(Builder *b) {
                 continue;
             }
             if (t->kind == TK_DOTS) {
+                if (!(b->fs->p->flags & PF_VARARG)) {
+                    perr(p, "cannot use '...' outside a vararg function");
+                    return -1;
+                }
                 rpn_push(p, r, RI_VARG);
                 b->pos++;
                 b->expect_value = false;
@@ -1025,10 +1023,13 @@ static int build_expr(Builder *b) {
             b->expect_value = true;
             continue;
         }
-        if (t->kind == ',') {
+        if (t->kind == ',' ||
+            (t->kind == ';' && b->nops > 0 &&
+             b->ops[b->nops - 1].kind == OC_CTOR)) {
+            /* ';' separates constructor fields exactly like ',' */
             reduce_expr(b);
             OpEnt *top = b->nops > 0 ? &b->ops[b->nops - 1] : NULL;
-            if (top && top->kind == OC_CALL) {
+            if (t->kind == ',' && top && top->kind == OC_CALL) {
                 top->nargs++;
                 rpn_push(p, r, RI_NEXTARG);
                 b->pos++;
@@ -1113,11 +1114,29 @@ static int build_expr(Builder *b) {
 
 static int func_body(P *p, Engine *e, FuncState *parent, int paren_pos,
                      int fn_pos, const char *selfname, uint32_t selflen) {
-    if (p->nfs >= MAXFS) { perr(p, "too many nested functions"); return -1; }
+    /* bound nesting depth, not the total function count */
+    int depth = 0;
+    for (const FuncState *f = parent; f != NULL; f = f->prev) {
+        if (++depth >= MAXFS) { perr(p, "too many nested functions"); return -1; }
+    }
+    if (p->nfs >= p->fpoolcap) {
+        int ncap = p->fpoolcap ? p->fpoolcap * 2 : 64;
+        p->fpool = (FuncState **)ljx_mem_realloc(p->fpool,
+            (size_t)ncap * sizeof(FuncState *));
+        p->fpoolcap = ncap;
+    }
     FuncState *fs = (FuncState *)ljx_mem_alloc(sizeof(FuncState));
     if (fs == NULL) { perr(p, "out of memory"); return -1; }
     p->fpool[p->nfs++] = fs;
     cg_init(fs, parent, &p->lx, p->L);
+    /* snapshot enclosing visibility at the literal position: locals and
+     * upvalues declared later in the enclosing frames must not resolve */
+    fs->nenc = 0;
+    for (FuncState *f = parent; f != NULL && fs->nenc < MAXFS; f = f->prev) {
+        fs->encvis[fs->nenc] = f->nactvar;
+        fs->encuv[fs->nenc] = (uint16_t)(f->p->nupvals & 0xffffu);
+        fs->nenc++;
+    }
     if (selfname != NULL) { cg_new_local(fs, selfname, selflen); }
     int pos = paren_pos;
     if (p->tok[pos].kind != '(') { perr(p, "'(' expected"); return -1; }
@@ -1162,11 +1181,11 @@ static int func_body(P *p, Engine *e, FuncState *parent, int paren_pos,
     Proto *pp = parent->p;
     if (pp->nprotos == 0) {
         pp->protos = (Proto **)ljx_mem_alloc(8 * sizeof(Proto *));
-        pp->cap_pr = 8;
-    } else if (pp->nprotos >= pp->cap_pr) {
-        pp->cap_pr *= 2;
+        parent->cap_pr = 8;
+    } else if (pp->nprotos >= parent->cap_pr) {
+        parent->cap_pr *= 2;
         pp->protos = (Proto **)ljx_mem_realloc(pp->protos,
-            (size_t)pp->cap_pr * sizeof(Proto *));
+            (size_t)parent->cap_pr * sizeof(Proto *));
     }
     pp->protos[pp->nprotos++] = fs->p;
     return skim_body(p, fn_pos);
@@ -1207,6 +1226,8 @@ static int stmt_local(P *p, Engine *e, FuncState *fs, int pos) {
         cg_new_local(fs, name, len); /* visible to its own body for recursion */
         int end = func_body(p, e, fs, pos + 2, pos, NULL, 0);
         if (end < 0) { return -1; }
+        /* record the local function name for tracebacks */
+        p->fpool[p->nfs - 1]->p->dbgname = ljx_str_new(p->L, name, len);
         if ((int)fs->p->nprotos - 1 > (int)MAXARG_Bx) {
             perr(p, "too many nested functions");
             return -1;
@@ -1509,9 +1530,12 @@ static int step_if(Engine *e, WItem *w, int pos) {
         if (always == 0) {
             cg_patch_cond(fs, cond.t, cg_pc(fs));
             w->exit_list = cond.f; /* false jumps to the next arm */
-        } else if (always == 2) {
-            w->jtop = -2; /* arm is dead */
+        } else if (always == 1) {
+            /* statically false condition: skip the arm unconditionally */
+            w->exit_list = cg_jump(fs);
         }
+        /* always == 2: the arm always runs; the arm-exit jump emitted at the
+         * next arm or end skips the dead remaining arms */
         cg_block_enter(fs, 0);
         push_block(e, fs, e2 + 1);
         w->phase = 1;
@@ -1520,6 +1544,9 @@ static int step_if(Engine *e, WItem *w, int pos) {
     if (w->phase == 1) {
         int t = p->tok[pos].kind;
         if (t == TK_ELSEIF) {
+            /* a taken arm jumps over the remaining arms */
+            int j = cg_jump(fs);
+            w->jend = cg_concat(fs, w->jend, j);
             if (w->exit_list >= 0) { cg_patchtohere(fs, w->exit_list); }
             w->phase = 0;
             return pos;
@@ -1563,12 +1590,16 @@ static int step_while(Engine *e, WItem *w, int pos) {
         if (p->tok[e2].kind != TK_DO) { perr(p, "'do' expected"); return -1; }
         int always = cg_goif(fs, &cond, false);
         w->exit_list = -1;
+        w->exit2 = 0;
         if (always == 0) {
             cg_patch_cond(fs, cond.t, cg_pc(fs));
             w->exit_list = cond.f;
-        } else if (always == 2) {
-            w->exit_list = -2; /* loop never runs */
+        } else if (always == 1) {
+            /* condition statically false: jump over the never-run body */
+            w->exit_list = cg_jump(fs);
+            w->exit2 = 1;
         }
+        /* always == 2: condition statically true; no exit list */
         cg_block_enter(fs, 1);
         w->blidx = fs->nbl - 1;
         w->breg = fs->bl[w->blidx].nactvar;
@@ -1577,16 +1608,16 @@ static int step_while(Engine *e, WItem *w, int pos) {
         return e2 + 1;
     }
     if (p->tok[pos].kind != TK_END) { perr(p, "'end' expected"); return -1; }
-    if (w->exit_list != -2) {
-        if (cg_loop_need_uclo(fs, w->blidx)) {
-            cg_emit(fs, mk_ABC(OP_CLOSE, (uint32_t)w->breg, 0, 0));
-        }
+    /* the body block left at its 'end' closer (closing its upvalues);
+     * exit2 == 1 marks a statically false loop with no back edge */
+    if (w->exit2 != 1) {
         int j = cg_jump(fs);
         cg_patch(fs, j, w->jtop);
-        w->exit_list = cg_concat(fs, w->exit_list, w->break_list);
+        w->exit_list = (w->exit_list == -1 || w->exit_list == -2)
+            ? w->break_list
+            : cg_concat(fs, w->exit_list, w->break_list);
     }
     cg_patchtohere(fs, w->exit_list);
-    /* the loop body block already left this block */
     e->nw--;
     return pos + 1;
 }
@@ -1610,16 +1641,19 @@ static int step_repeat(Engine *e, WItem *w, int pos) {
     int e2 = expr_full(p, e, fs, pos + 1, &cond);
     if (e2 < 0) { return -1; }
     int always = cg_goif(fs, &cond, true);
-    if (always == 0) {
-        /* jumps when the condition is true: exit target is here */
-        cg_patch_cond(fs, cond.t, cg_pc(fs));
-    }
     if (always != 1) {
-        if (cg_loop_need_uclo(fs, w->blidx)) {
+        /* close body upvalues on the loop-back path; the exit path closes at
+         * the deferred block leave below */
+        if (fs->bl[w->blidx].need_uclo) {
             cg_emit(fs, mk_ABC(OP_CLOSE, (uint32_t)w->breg, 0, 0));
         }
         int j = cg_jump(fs);
         cg_patch(fs, j, w->jtop);
+        int exit = cg_pc(fs);
+        if (always == 0) {
+            /* jumps when the condition holds: the exit target is here */
+            cg_patch_cond(fs, cond.t, exit);
+        }
     }
     cg_patchtohere(fs, w->break_list);
     cg_block_leave(fs); /* deferred: until saw the body locals */
@@ -1677,9 +1711,8 @@ static int step_numfor(Engine *e, WItem *w, int pos) {
         return e2 + 1;
     }
     if (p->tok[pos].kind != TK_END) { perr(p, "'end' expected"); return -1; }
-    if (cg_loop_need_uclo(fs, w->blidx)) {
-        cg_emit(fs, mk_ABC(OP_CLOSE, (uint32_t)w->breg, 0, 0));
-    }
+    /* the body block left at its 'end' closer, closing its upvalues above
+     * the loop base right before the back edge */
     {   /* FORLOOP branches back to the body start */
         int fl = cg_emit(fs, mk_AsBx(OP_FORLOOP, (uint32_t)w->a, 0));
         cg_fix_sbx(fs, fl, mk_AsBx(OP_FORLOOP, (uint32_t)w->a, 0),
@@ -1756,9 +1789,6 @@ static int step_genfor(Engine *e, WItem *w, int pos) {
         return lastpos + 1;
     }
     if (p->tok[pos].kind != TK_END) { perr(p, "'end' expected"); return -1; }
-    if (cg_loop_need_uclo(fs, w->blidx)) {
-        cg_emit(fs, mk_ABC(OP_CLOSE, (uint32_t)w->breg, 0, 0));
-    }
     {
         int j = cg_jump(fs);
         cg_patch(fs, j, w->jtop);
@@ -1799,8 +1829,10 @@ static int step_block(Engine *e, WItem *w) {
                 if (p->tok[pos].kind != TK_END) { perr(p, "'end' expected"); return -1; }
                 pos++;
             }
-            cg_finish(fs);
+            /* leave the body block first so an upvalue CLOSE lands before
+             * the implicit return */
             cg_block_leave(fs);
+            cg_finish(fs);
             e->nw--;
             return pos;
         }
@@ -1893,9 +1925,29 @@ Proto *ljx_compile(lua_State *L, const char *src, size_t len,
     /* collect tokens; TK_STR payloads are copied to stable storage */
     for (;;) {
         ljx_lex_next(&p.lx);
-        if (p.lx.has_err) { *err = strdup_(p.lx.errbuf); return NULL; }
+        if (p.lx.has_err) {
+            for (int i = 0; i < p.ntok; i++) {
+                if (p.tok[i].kind == TK_STR) {
+                    ljx_mem_free(p.tok[i].str, p.tok[i].len + 1);
+                }
+            }
+            ljx_mem_free(p.tok, (size_t)p.tokcap * sizeof(Token));
+            if (p.lx.sbuf != NULL) { ljx_mem_free(p.lx.sbuf, p.lx.scap); }
+            *err = strdup_(p.lx.errbuf);
+            return NULL;
+        }
         if (p.ntok >= p.tokcap) {
-            if (p.tokcap > (1 << 24)) { *err = strdup_("chunk too large"); return NULL; }
+            if (p.tokcap > (1 << 24)) {
+                for (int i = 0; i < p.ntok; i++) {
+                    if (p.tok[i].kind == TK_STR) {
+                        ljx_mem_free(p.tok[i].str, p.tok[i].len + 1);
+                    }
+                }
+                ljx_mem_free(p.tok, (size_t)p.tokcap * sizeof(Token));
+                if (p.lx.sbuf != NULL) { ljx_mem_free(p.lx.sbuf, p.lx.scap); }
+                *err = strdup_("chunk too large");
+                return NULL;
+            }
             int ncap = p.tokcap ? p.tokcap * 2 : 256;
             Token *nt = (Token *)ljx_mem_realloc(p.tok, (size_t)ncap * sizeof(Token));
             p.tok = nt;
@@ -1912,6 +1964,9 @@ Proto *ljx_compile(lua_State *L, const char *src, size_t len,
     }
     /* main function state */
     FuncState *fs = (FuncState *)ljx_mem_alloc(sizeof(FuncState));
+    p.fpoolcap = 64;
+    p.fpool = (FuncState **)ljx_mem_alloc(
+        (size_t)p.fpoolcap * sizeof(FuncState *));
     p.fpool[0] = fs;
     p.nfs = 1;
     if (fs == NULL) { *err = strdup_("out of memory"); return NULL; }
@@ -1931,7 +1986,7 @@ Proto *ljx_compile(lua_State *L, const char *src, size_t len,
         /* free token string copies */
         for (int i = 0; i < p.ntok; i++) {
             if (p.tok[i].kind == TK_STR) {
-                ljx_mem_free((void *)p.tok[i].str, p.tok[i].len + 1);
+                ljx_mem_free(p.tok[i].str, p.tok[i].len + 1);
             }
         }
         ljx_mem_free(p.tok, (size_t)p.tokcap * sizeof(Token));
@@ -1941,6 +1996,7 @@ Proto *ljx_compile(lua_State *L, const char *src, size_t len,
         for (int i = 0; i < p.nfs; i++) {
             ljx_mem_free(p.fpool[i], sizeof(FuncState));
         }
+        ljx_mem_free(p.fpool, (size_t)p.fpoolcap * sizeof(FuncState *));
         return result;
     }
     if (p.err != NULL) { *err = p.err; }
@@ -1950,7 +2006,7 @@ Proto *ljx_compile(lua_State *L, const char *src, size_t len,
      * runtime owns prototype lifetimes (the collector is not built yet) */
     for (int i = 0; i < p.ntok; i++) {
         if (p.tok[i].kind == TK_STR) {
-            ljx_mem_free((void *)p.tok[i].str, p.tok[i].len + 1);
+            ljx_mem_free(p.tok[i].str, p.tok[i].len + 1);
         }
     }
     ljx_mem_free(p.tok, (size_t)p.tokcap * sizeof(Token));
@@ -1959,6 +2015,7 @@ Proto *ljx_compile(lua_State *L, const char *src, size_t len,
     for (int i = 0; i < p.nfs; i++) {
         ljx_mem_free(p.fpool[i], sizeof(FuncState));
     }
+    ljx_mem_free(p.fpool, (size_t)p.fpoolcap * sizeof(FuncState *));
     return NULL;
 }
 

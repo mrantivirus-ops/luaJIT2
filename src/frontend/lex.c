@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <locale.h>
 
 static const char *const keywords[] = {
     "and", "break", "do", "else", "elseif", "end", "false", "for",
@@ -25,10 +26,10 @@ void ljx_lex_init(Lexer *lx, const char *src, size_t len, const char *name) {
 const char *ljx_lex_err(Lexer *lx) { return lx->errbuf; }
 
 static int fail(Lexer *lx, const char *msg) {
-    lx->has_err = 1;
     if (!lx->has_err) {
         snprintf(lx->errbuf, sizeof lx->errbuf, "%s:%u: %s", lx->chunkname,
                  lx->line, msg);
+        lx->has_err = 1;
     }
     lx->t.kind = TK_EOF;
     return 0;
@@ -113,8 +114,11 @@ static int scan_esc(Lexer *lx) {
     case '\\': case '"': case '\'': lx->pos++; return c;
     case '\n': adv(lx); return 10;
     case '\r':
+        /* an escaped newline of either form stores '\n' and counts a line */
         if (peek(lx) == '\n') { lx->pos += 2; lx->line++; return 10; }
-        lx->pos++; return 13;
+        lx->pos++;
+        lx->line++;
+        return 10;
     default: break;
     }
     if (c >= '0' && c <= '9') {
@@ -145,7 +149,7 @@ static int scan_string(Lexer *lx, int q) {
             lx->t.len = n;
             return 1;
         }
-        if (c == '\n') { return fail(lx, "unfinished string"); }
+        if (c == '\n' || c == '\r') { return fail(lx, "unfinished string"); }
         if (c == '\\') {
             lx->pos++;
             int e = scan_esc(lx);
@@ -153,82 +157,133 @@ static int scan_string(Lexer *lx, int q) {
             lx->sbuf[n++] = (char)e;
             continue;
         }
-        if (c == '\r' && peek(lx) == '\n') {
-            lx->sbuf[n++] = '\n';
-            adv(lx);
-            adv(lx);
-            continue;
-        }
         lx->sbuf[n++] = c;
         adv(lx);
     }
 }
 
+/* strtod against the numeral text in sbuf, patched for the active locale's
+ * decimal point (Lua 5.1 luaO_str2d behavior); the whole text must convert */
+static int lex_strtod(Lexer *lx, uint32_t n) {
+    lx->sbuf[n] = '\0';
+    const char *dp = localeconv()->decimal_point;
+    if (dp != NULL && dp[0] != '.' && dp[1] == '\0') {
+        for (uint32_t i = 0; i < n; i++) {
+            if (lx->sbuf[i] == '.') { lx->sbuf[i] = dp[0]; }
+        }
+    }
+    char *end = NULL;
+    double d = strtod(lx->sbuf, &end);
+    if (end == NULL || (size_t)(end - lx->sbuf) != (size_t)n) {
+        return fail(lx, "malformed number");
+    }
+    lx->t.kind = TK_NUM;
+    lx->t.num = d;
+    return 1;
+}
+
+static int is_digit10(int c) { return c >= '0' && c <= '9'; }
+static int is_hexdigit(int c) {
+    return is_digit10(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+/* Lua letters inside a numeral (no underscore) */
+static int is_alnum_(int c) {
+    return is_digit10(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static int nb_put(Lexer *lx, uint32_t *n, int c) {
+    if (!buf_reserve(lx, *n + 1)) { return 0; }
+    lx->sbuf[(*n)++] = (char)c;
+    return 1;
+}
+
 static int scan_number(Lexer *lx) {
-    char buf[224];
     uint32_t n = 0;
     if (cur(lx) == '0' && (peek(lx) == 'x' || peek(lx) == 'X')) {
+        if (!nb_put(lx, &n, '0') || !nb_put(lx, &n, peek(lx))) { return 0; }
         lx->pos += 2;
-        while (n + 2 < sizeof buf) {
-            int c = cur(lx);
-            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-                (c >= 'A' && c <= 'F')) {
-                buf[n++] = (char)c;
-                lx->pos++;
-            } else { break; }
+        while (is_hexdigit(cur(lx))) {
+            if (!nb_put(lx, &n, cur(lx))) { return 0; }
+            lx->pos++;
         }
-        if (n == 0) { return fail(lx, "malformed number"); }
-        if (n > 16) { return fail(lx, "malformed number"); }
+        if (n == 2) { return fail(lx, "malformed number"); }
+        if (cur(lx) == '.' || cur(lx) == 'p' || cur(lx) == 'P') {
+            /* hex float: 0xH+[.H*][p[+-]D+] */
+            if (cur(lx) == '.') {
+                if (!nb_put(lx, &n, '.')) { return 0; }
+                lx->pos++;
+                while (is_hexdigit(cur(lx))) {
+                    if (!nb_put(lx, &n, cur(lx))) { return 0; }
+                    lx->pos++;
+                }
+            }
+            if (cur(lx) == 'p' || cur(lx) == 'P') {
+                if (!nb_put(lx, &n, 'p')) { return 0; }
+                lx->pos++;
+                if (cur(lx) == '+' || cur(lx) == '-') {
+                    if (!nb_put(lx, &n, cur(lx))) { return 0; }
+                    lx->pos++;
+                }
+                int ne = 0;
+                while (is_digit10(cur(lx))) {
+                    if (!nb_put(lx, &n, cur(lx))) { return 0; }
+                    lx->pos++;
+                    ne++;
+                }
+                if (ne == 0) { return fail(lx, "malformed number"); }
+            }
+            return lex_strtod(lx, n);
+        }
+        if (is_alnum_(cur(lx)) || cur(lx) == '.') {
+            return fail(lx, "malformed number");
+        }
+        /* integer fast path when the value fits 64 bits exactly */
+        uint32_t sig = n - 2;
+        uint32_t i = 2;
+        while (i < n && lx->sbuf[i] == '0') { i++; sig--; }
+        if (sig > 16) { return lex_strtod(lx, n); }
         uint64_t v = 0;
-        for (uint32_t i = 0; i < n; i++) {
-            unsigned char ch = (unsigned char)buf[i];
+        for (uint32_t j = 2; j < n; j++) {
+            unsigned char ch = (unsigned char)lx->sbuf[j];
             uint32_t d = (uint32_t)((ch <= '9') ? ch - '0' : (ch | 0x20) - 'a' + 10);
-            if (v > (UINT64_MAX >> 4)) { return fail(lx, "malformed number"); }
             v = v * 16u + d;
         }
         lx->t.kind = TK_NUM;
         lx->t.num = (double)v;
         return 1;
     }
-    while (n + 2 < sizeof buf && cur(lx) >= '0' && cur(lx) <= '9') {
-        buf[n++] = (char)cur(lx);
+    /* decimal: D+[.D*][e[+-]D+] */
+    while (is_digit10(cur(lx))) {
+        if (!nb_put(lx, &n, cur(lx))) { return 0; }
         lx->pos++;
     }
-    if (cur(lx) == '.' && peek(lx) != '.') {
-        if (n + 1 >= sizeof buf) { return fail(lx, "malformed number"); }
-        buf[n++] = '.';
+    if (cur(lx) == '.') {
+        if (!nb_put(lx, &n, '.')) { return 0; }
         lx->pos++;
-        while (n + 2 < sizeof buf && cur(lx) >= '0' && cur(lx) <= '9') {
-            buf[n++] = (char)cur(lx);
+        while (is_digit10(cur(lx))) {
+            if (!nb_put(lx, &n, cur(lx))) { return 0; }
             lx->pos++;
         }
     }
     if (cur(lx) == 'e' || cur(lx) == 'E') {
-        if (n + 3 >= sizeof buf) { return fail(lx, "malformed number"); }
-        size_t save = lx->pos;
-        uint32_t nsave = n;
-        buf[n++] = 'e';
+        if (!nb_put(lx, &n, 'e')) { return 0; }
         lx->pos++;
-        if (cur(lx) == '+' || cur(lx) == '-') { buf[n++] = (char)cur(lx); lx->pos++; }
-        int nd = 0;
-        while (n + 2 < sizeof buf && cur(lx) >= '0' && cur(lx) <= '9') {
-            buf[n++] = (char)cur(lx);
+        if (cur(lx) == '+' || cur(lx) == '-') {
+            if (!nb_put(lx, &n, cur(lx))) { return 0; }
             lx->pos++;
-            nd++;
         }
-        if (nd == 0) { lx->pos = save; n = nsave; }
+        int ne = 0;
+        while (is_digit10(cur(lx))) {
+            if (!nb_put(lx, &n, cur(lx))) { return 0; }
+            lx->pos++;
+            ne++;
+        }
+        if (ne == 0) { return fail(lx, "malformed number"); }
     }
-    if (n == 0) { return fail(lx, "malformed number"); }
-    if (buf[n - 1] == 'e' || buf[n - 1] == '+' || buf[n - 1] == '-') {
+    if (is_alnum_(cur(lx)) || cur(lx) == '.') {
         return fail(lx, "malformed number");
     }
-    buf[n] = '\0';
-    char *end = NULL;
-    double d = strtod(buf, &end);
-    if (end == NULL || *end != '\0') { return fail(lx, "malformed number"); }
-    lx->t.kind = TK_NUM;
-    lx->t.num = d;
-    return 1;
+    return lex_strtod(lx, n);
 }
 
 void ljx_lex_next(Lexer *lx) {

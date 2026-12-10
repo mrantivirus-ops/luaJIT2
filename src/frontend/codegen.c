@@ -24,13 +24,13 @@ int cg_emit(FuncState *fs, uint32_t insn) {
     if (p->nins == 0) {
         p->insns = (uint32_t *)ljx_mem_alloc(16 * sizeof(uint32_t));
         p->lines = (uint32_t *)ljx_mem_alloc(16 * sizeof(uint32_t));
-        p->cap_ins = 16;
-    } else if (p->nins >= p->cap_ins) {
-        p->cap_ins *= 2;
+        fs->cap_ins = 16;
+    } else if (p->nins >= fs->cap_ins) {
+        fs->cap_ins *= 2;
         p->insns = (uint32_t *)ljx_mem_realloc(p->insns,
-            (size_t)p->cap_ins * sizeof(uint32_t));
+            (size_t)fs->cap_ins * sizeof(uint32_t));
         p->lines = (uint32_t *)ljx_mem_realloc(p->lines,
-            (size_t)p->cap_ins * sizeof(uint32_t));
+            (size_t)fs->cap_ins * sizeof(uint32_t));
     }
     p->insns[p->nins] = insn;
     p->lines[p->nins] = fs->cline;
@@ -47,7 +47,8 @@ void cg_fix_sbx(FuncState *fs, int pc, uint32_t insn, int32_t off) {
         cg_error(fs, "function too large");
         return;
     }
-    fs->p->insns[pc] = insn;
+    /* the caller passes the opcode/A fields; the offset lands here */
+    fs->p->insns[pc] = mk_AsBx(insn_op(insn), insn_a(insn), off);
 }
 
 int cg_pc(FuncState *fs) { return (int)fs->p->nins; }
@@ -58,7 +59,13 @@ int cg_pc(FuncState *fs) { return (int)fs->p->nins; }
 int cg_jump(FuncState *fs) { return cg_emit(fs, mk_AsBx(OP_JMP, 0, -1)); }
 
 static void set_sbx(FuncState *fs, int pc, int32_t off) {
-    fs->p->insns[pc] = mk_AsBx(OP_JMP, 0, off);
+    if (off > MAXARG_sBx || off < -MAXARG_sBx) {
+        cg_error(fs, "function too large");
+        return;
+    }
+    uint32_t op = insn_op(fs->p->insns[pc]);
+    uint32_t a = insn_a(fs->p->insns[pc]);
+    fs->p->insns[pc] = mk_AsBx(op, a, off);
 }
 
 static int next_node(FuncState *fs, int pc) {
@@ -70,12 +77,7 @@ static int next_node(FuncState *fs, int pc) {
 /* rewrite one jump node in place; list-walking callers must use this and
  * not cg_patch, which would re-walk the patched chain links as targets */
 static void patch_one(FuncState *fs, int pc, int target) {
-    int32_t d = (int32_t)(target - pc - 1);
-    if (d > MAXARG_sBx || d < -MAXARG_sBx) {
-        cg_error(fs, "function too large");
-        return;
-    }
-    set_sbx(fs, pc, d);
+    set_sbx(fs, pc, (int32_t)(target - pc - 1));
 }
 
 void cg_patch(FuncState *fs, int list, int target) {
@@ -162,11 +164,11 @@ static int k_add(FuncState *fs, uint64_t box) {
     Proto *p = fs->p;
     if (p->nconst == 0) {
         p->consts = (Value *)ljx_mem_alloc(64 * sizeof(Value));
-        p->cap_k = 64;
-    } else if (p->nconst >= p->cap_k) {
-        p->cap_k *= 2;
+        fs->cap_k = 64;
+    } else if (p->nconst >= fs->cap_k) {
+        fs->cap_k *= 2;
         p->consts = (Value *)ljx_mem_realloc(p->consts,
-            (size_t)p->cap_k * sizeof(Value));
+            (size_t)fs->cap_k * sizeof(Value));
     }
     p->consts[p->nconst] = box;
     uint32_t j = (uint32_t)mix64(box) & (fs->ccap - 1);
@@ -251,6 +253,14 @@ void cg_block_enter(FuncState *fs, int isloop) {
 
 void cg_block_leave(FuncState *fs) {
     BlockCnt *bl = &fs->bl[fs->nbl - 1];
+    if (bl->need_uclo) {
+        /* close upvalues above the block entry before its slots are reused */
+        cg_emit(fs, mk_ABC(OP_CLOSE, bl->nactvar, 0, 0));
+        bl->need_uclo = 0;
+    }
+    for (int i = fs->nactvar - 1; i >= (int)bl->nactvar; i--) {
+        fs->p->locs[i].endpc = (uint32_t)fs->p->nins;
+    }
     fs->nactvar = bl->nactvar;
     fs->freereg = (uint16_t)fs->nactvar;
     fs->nbl--;
@@ -261,6 +271,23 @@ void cg_new_local(FuncState *fs, const char *name, uint32_t len) {
         cg_error(fs, "too many local variables");
         return;
     }
+    Proto *p = fs->p;
+    if (p->nlocs == 0) {
+        p->locs = (LocInfo *)ljx_mem_alloc(8 * sizeof(LocInfo));
+        fs->cap_loc = 8;
+    } else if (p->nlocs >= fs->cap_loc) {
+        fs->cap_loc *= 2;
+        p->locs = (LocInfo *)ljx_mem_realloc(p->locs,
+            (size_t)fs->cap_loc * sizeof(LocInfo));
+    }
+    /* hidden control locals carry the conventional 5.1 debug name */
+    const char *dbgname = name != NULL ? name : "(for state)";
+    uint32_t dbglen = name != NULL ? len : (uint32_t)strlen("(for state)");
+    String *s = ljx_str_new(fs->L, dbgname, dbglen);
+    p->locs[p->nlocs].name = s;
+    p->locs[p->nlocs].startpc = (uint32_t)p->nins;
+    p->locs[p->nlocs].endpc = UINT32_MAX;
+    p->nlocs++;
     fs->actvar[fs->nactvar].name = name;
     fs->actvar[fs->nactvar].len = len;
     fs->nactvar++;
@@ -301,21 +328,24 @@ int cg_searchvar(FuncState *fs, const char *name, uint32_t len, Exp *e) {
 }
 
 static int uv_add(FuncState *fs, const char *name, uint32_t len,
-                  uint8_t instack, uint8_t idx) {
+                  uint8_t instack, uint8_t idx, int uvbound) {
     if (fs->p->nupvals >= MAXUPVAL) { cg_error(fs, "too many upvalues"); return -1; }
-    for (uint32_t i = 0; i < fs->p->nupvals; i++) {
+    /* dedup only against descriptors the capturing body could see: ones
+     * added later belong to sibling literals and may bind another source */
+    int limit = uvbound < (int)fs->p->nupvals ? uvbound : (int)fs->p->nupvals;
+    for (int i = 0; i < limit; i++) {
         if (fs->upname[i].len == len && memcmp(fs->upname[i].name, name, len) == 0) {
-            return (int)i;
+            return i;
         }
     }
     Proto *p = fs->p;
     if (p->nupvals == 0) {
         p->upvals = (UpvalDesc *)ljx_mem_alloc(8 * sizeof(UpvalDesc));
-        p->cap_uv = 8;
-    } else if (p->nupvals >= p->cap_uv) {
-        p->cap_uv *= 2;
+        fs->cap_uv = 8;
+    } else if (p->nupvals >= fs->cap_uv) {
+        fs->cap_uv *= 2;
         p->upvals = (UpvalDesc *)ljx_mem_realloc(p->upvals,
-            (size_t)p->cap_uv * sizeof(UpvalDesc));
+            (size_t)fs->cap_uv * sizeof(UpvalDesc));
     }
     fs->upname[p->nupvals].name = name;
     fs->upname[p->nupvals].len = len;
@@ -334,15 +364,18 @@ int cg_upval(FuncState *fs, const char *name, uint32_t len) {
             return (int)i;
         }
     }
+    /* the enclosing chain, nearest definer first; visibility is bounded by
+     * the snapshot taken when this body was queued, so locals declared
+     * after the function literal do not resolve (Lua 5.1 scope timing) */
     FuncState *chain[MAXFS];
-    int depth = 0;
-    for (FuncState *f = fs->prev; f != NULL && depth < MAXFS; f = f->prev) {
-        chain[depth++] = f;
+    int depth = fs->nenc;
+    for (int d = 0; d < depth; d++) {
+        chain[d] = (d == 0) ? fs->prev : chain[d - 1]->prev;
     }
     int found_depth = -1, found_reg = -1, found_uv = -1;
     for (int d = 0; d < depth; d++) {
         FuncState *f = chain[d];
-        for (int i = (int)f->nactvar - 1; i >= 0; i--) {
+        for (int i = (int)fs->encvis[d] - 1; i >= 0; i--) {
             if (f->actvar[i].len == len && memcmp(f->actvar[i].name, name, len) == 0) {
                 found_depth = d;
                 found_reg = i;
@@ -350,10 +383,10 @@ int cg_upval(FuncState *fs, const char *name, uint32_t len) {
             }
         }
         if (found_depth >= 0) { break; }
-        for (uint32_t i = 0; i < f->p->nupvals; i++) {
+        for (int i = 0; i < (int)fs->encuv[d]; i++) {
             if (f->upname[i].len == len && memcmp(f->upname[i].name, name, len) == 0) {
                 found_depth = d;
-                found_uv = (int)i;
+                found_uv = i;
                 break;
             }
         }
@@ -367,7 +400,9 @@ int cg_upval(FuncState *fs, const char *name, uint32_t len) {
     for (int d = found_depth - 1; d >= -1; d--) {
         FuncState *recipient = (d >= 0) ? chain[d] : fs;
         int idx = uv_add(recipient, name, len, (uint8_t)cur_instack,
-                         (uint8_t)cur_idx);
+                         (uint8_t)cur_idx,
+                         d >= 0 ? (int)fs->encuv[d]
+                               : (int)recipient->p->nupvals);
         if (idx < 0) { return -1; }
         cur_instack = 0;
         cur_idx = idx;
@@ -388,8 +423,7 @@ static uint32_t rk_key_word(const Exp *e) {
 
 /* right operand of a comparison to an RK word; literal primitives and
  * constants past the RK range load into a fresh register above the run */
-static uint32_t comp_right(FuncState *fs, const Exp *e, int *base) {
-    *base = fs->freereg;
+static uint32_t comp_right(FuncState *fs, const Exp *e) {
     if (e->rkind == RK_REG) { return (uint32_t)e->reg2; }
     if ((e->rkind == RK_KNUM || e->rkind == RK_KSTR) &&
         e->rkidx <= (int)MAXARG_A) {
@@ -428,13 +462,15 @@ static int comp_emit_jump(FuncState *fs, Exp *e, bool jump_when_true) {
     case '>':   op = OP_LT; a = 1; swap = true; break;  /* B < A */
     default:    op = OP_LE; a = 1; swap = true; break;  /* B <= A */
     }
-    int base;
-    uint32_t right = comp_right(fs, e, &base);
+    uint32_t right = comp_right(fs, e);
     if (cg_failed(fs)) { return -1; }
     uint32_t left = (uint32_t)e->reg;
     cg_emit(fs, swap ? mk_ABC(op, a, right, left) : mk_ABC(op, a, left, right));
     int j = cg_jump(fs);
-    fs->freereg = (uint16_t)base; /* operand temps are dead */
+    /* both operand temps started at the level recorded in nres: release
+     * them so list contexts (call args, returns, constructors) see the
+     * result in the freed window slot */
+    if (e->nres < fs->freereg) { fs->freereg = (uint16_t)e->nres; }
     return j;
 }
 
@@ -698,12 +734,6 @@ static uint32_t call_count(FuncState *fs, int n) {
     return (uint32_t)(n + 1);
 }
 
-void cg_call_begin(FuncState *fs, Exp *f) {
-    cg_reservereg(fs, 1);
-    if (cg_failed(fs)) { return; }
-    cg_discharge_reg(fs, f, fs->freereg - 1);
-}
-
 /* emit a call at window base w; margs selects the B == 0 form where the
  * argument list runs to top (previous multret result supplies the tail) */
 int cg_call_emit(FuncState *fs, Exp *e, int w, int nargs, bool margs, int nres) {
@@ -780,7 +810,6 @@ void cg_binop(FuncState *fs, Exp *e1, Exp *e2, int token) {
         cg_discharge_nextreg(fs, e1);
         cg_discharge_nextreg(fs, e2);
         e1->kind = EK_CONC;
-        e1->reg = e1->reg; /* set by discharge */
         e1->nres = 2;
         e1->t = e1->f = -1;
         return;
@@ -813,7 +842,9 @@ void cg_binop(FuncState *fs, Exp *e1, Exp *e2, int token) {
                 return;
             }
         }
-        /* left operand into a register */
+        /* left operand into a register; nres records the register level the
+         * operand temps start at so comp_emit_jump can release them */
+        e1->nres = fs->freereg;
         if (e1->kind != EK_LOCAL && e1->kind != EK_CALL) {
             cg_discharge_anyreg(fs, e1);
         }
@@ -963,6 +994,19 @@ void cg_finish(FuncState *fs) {
     if (!last_is_ret) {
         cg_emit(fs, mk_ABC(OP_RETURN, 0, 1, 0));
     }
-    /* trim register window: unused capacity stays, sizes are final */
-    (void)fs;
+    /* locals still live at the function end close here */
+    for (uint32_t i = 0; i < fs->p->nlocs; i++) {
+        if (fs->p->locs[i].endpc == UINT32_MAX) {
+            fs->p->locs[i].endpc = fs->p->nins;
+        }
+    }
+    /* the dedup table is compiler scratch: its contents live in the pool */
+    if (fs->ckey != NULL) {
+        ljx_mem_free(fs->ckey, (size_t)fs->ccap * sizeof(uint64_t));
+        ljx_mem_free(fs->cval, (size_t)fs->ccap * sizeof(int));
+        fs->ckey = NULL;
+        fs->cval = NULL;
+        fs->ccap = 0;
+        fs->cused = 0;
+    }
 }

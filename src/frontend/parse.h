@@ -38,7 +38,7 @@ typedef struct BlockCnt {
 } BlockCnt;
 
 #define MAXVARS 200
-#define MAXFS 200
+#define MAXFS 200   /* maximum function nesting depth, not the total count */
 
 typedef struct FuncState {
     Proto *p;   /* plain memory, owned by the closure that wraps it */
@@ -62,6 +62,16 @@ typedef struct FuncState {
     uint64_t *ckey;
     int *cval;
     uint32_t ccap, cused;
+    /* compiler-only growth capacities for the proto arrays */
+    uint32_t cap_ins, cap_k, cap_pr, cap_uv, cap_loc;
+    /* per-depth visibility snapshots taken when this body was queued: the
+     * enclosing locals and upvalues a name lookup may resolve against, in
+     * definer order (fs->prev first).  A body compiles after later siblings
+     * of its literal may have extended the enclosing frames; the snapshot
+     * preserves Lua 5.1 resolve-at-literal-position scope timing */
+    uint16_t encvis[MAXFS];
+    uint16_t encuv[MAXFS];
+    int nenc;
 } FuncState;
 
 /* emit / fixups */
@@ -94,7 +104,6 @@ int cg_loop_need_uclo(FuncState *fs, int blidx); /* any block above blidx captur
 
 /* expressions */
 int cg_valreg(const Exp *e); /* register holding the value (LOCAL/CALL) */
-void cg_call_begin(FuncState *fs, Exp *f);       /* callee to the next register */
 void cg_discharge_reg(FuncState *fs, Exp *e, int reg);
 void cg_discharge_anyreg(FuncState *fs, Exp *e);
 void cg_discharge_nextreg(FuncState *fs, Exp *e);
@@ -103,7 +112,7 @@ void cg_index(FuncState *fs, Exp *v, Exp *k);
 void cg_tset(FuncState *fs, Exp *e, int reg);
 int cg_call_emit(FuncState *fs, Exp *e, int w, int nargs, bool margs, int nres);
 void cg_adjust_call(FuncState *fs, Exp *e, int nres);
-int cg_goif(FuncState *fs, Exp *e, bool want);   /* 0 normal, 1 always true, 2 always false */
+int cg_goif(FuncState *fs, Exp *e, bool want);   /* 0 dynamic, 1 always == want, 2 always != want */
 void cg_patch_cond(FuncState *fs, int list, int target); /* rewrites TESTSET placeholders */
 void cg_binop(FuncState *fs, Exp *e1, Exp *e2, int token);
 void cg_unop(FuncState *fs, Exp *e, int token);
