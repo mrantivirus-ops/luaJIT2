@@ -1,1 +1,3 @@
 core
+
+scripts/segv_guard.so

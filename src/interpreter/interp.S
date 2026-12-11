@@ -85,21 +85,19 @@ ljx_asm_run:
 /* ---------- hot handlers ---------- */
 
 .Lh_MOVE:
-    mov     ecx, eax
     mov     edx, eax
-    shr     ecx, 18
-    and     ecx, 0xff              /* A */
     and     edx, 0x1ff             /* B */
+    ror     eax, 18                 /* A -> low byte (stoke-verified) */
+    movzx   ecx, al
     mov     r8, [r12 + rdx*8]
     mov     [r12 + rcx*8], r8
     jmp     .Ldispatch
 
 .Lh_LOADK:
-    mov     ecx, eax
     mov     edx, eax
-    shr     ecx, 18
-    and     ecx, 0xff
     and     edx, 0x3ffff           /* Bx */
+    ror     eax, 18                 /* A -> low byte (stoke-verified) */
+    movzx   ecx, al
     mov     r9, [r11 + C_p]
     mov     r8, [r9 + P_consts]
     mov     r8, [r8 + rdx*8]
@@ -107,11 +105,10 @@ ljx_asm_run:
     jmp     .Ldispatch
 
 .Lh_LOADNIL:
-    mov     ecx, eax
     mov     edx, eax
-    shr     ecx, 18
-    and     ecx, 0xff
     and     edx, 0x1ff            /* B = count-1 */
+    ror     eax, 18                /* A -> low byte (stoke-verified) */
+    movzx   ecx, al
     add     edx, ecx               /* end = A + B */
     mov     r9, 0x7ff8000000000000
 .Lnil_loop:
@@ -122,14 +119,13 @@ ljx_asm_run:
     jmp     .Lnil_loop
 
 .Lh_LOADBOOL:
-    mov     ecx, eax
-    mov     edx, eax
     mov     r8d, eax
-    shr     ecx, 18
-    and     ecx, 0xff
     and     r8d, 0x1ff            /* B value */
-    shr     edx, 9
+    ror     eax, 9                 /* C -> low 9 bits, A -> high (stoke-verified) */
+    movzx   edx, ax
     and     edx, 0x1ff            /* C skip */
+    shr     eax, 9
+    movzx   ecx, al                /* A */
     mov     r9, 0x7ff9000000000000
     test    r8d, r8d
     jz      1f
@@ -146,14 +142,13 @@ ljx_asm_run:
 
 .macro ARITH2 opname, insn
 .Lh_\opname:
-    mov     ecx, eax
     mov     edx, eax
-    mov     r8d, eax
-    shr     ecx, 18
-    and     ecx, 0xff             /* A */
     and     edx, 0x1ff             /* B */
-    shr     r8d, 9
-    and     r8d, 0x1ff             /* C */
+    ror     eax, 9                  /* C -> low 9 bits (stoke-verified) */
+    movzx   r8d, ax
+    and     r8d, 0x1ff              /* C */
+    shr     eax, 9
+    movzx   ecx, al                 /* A */
     test    edx, 0x100
     jz      1f
     mov     r9, [r11 + C_p]
@@ -204,14 +199,13 @@ ljx_asm_run:
     ARITH2 "DIV", "divsd xmm0, xmm1"
 
 .Lh_MOD:
-    mov     ecx, eax
     mov     edx, eax
-    mov     r8d, eax
-    shr     ecx, 18
-    and     ecx, 0xff
     and     edx, 0x1ff
-    shr     r8d, 9
+    ror     eax, 9                 /* C -> low 9 bits (stoke-verified) */
+    movzx   r8d, ax
     and     r8d, 0x1ff
+    shr     eax, 9
+    movzx   ecx, al
     test    edx, 0x100
     jz      1f
     mov     r9, [r11 + C_p]
@@ -377,11 +371,10 @@ ljx_asm_run:
     jmp     .Ldispatch
 
 .Lh_UNM:
-    mov     ecx, eax
     mov     edx, eax
-    shr     ecx, 18
-    and     ecx, 0xff
     and     edx, 0x1ff
+    ror     eax, 18                 /* A -> low byte (stoke-verified) */
+    movzx   ecx, al
     mov     rdx, [r12 + rdx*8]
     mov     r10, rdx
     shr     r10, 32
@@ -402,11 +395,10 @@ ljx_asm_run:
     jmp     .Ldispatch
 
 .Lh_NOT:
-    mov     ecx, eax
     mov     edx, eax
-    shr     ecx, 18
-    and     ecx, 0xff
     and     edx, 0x1ff
+    ror     eax, 18                 /* A -> low byte (stoke-verified) */
+    movzx   ecx, al
     mov     rdx, [r12 + rdx*8]
     mov     r9, 0x7ff9000000000000
     mov     r8, 0x7ff8000000000000
@@ -423,14 +415,13 @@ cmp     rdx, r8
 
 /* ---- comparisons ---- */
 .Lh_EQ:
-    mov     ecx, eax
     mov     edx, eax
-    mov     r8d, eax
-    shr     ecx, 18
-    and     ecx, 0xff             /* A */
     and     edx, 0x1ff
-    shr     r8d, 9
+    ror     eax, 9                 /* C -> low 9 bits (stoke-verified) */
+    movzx   r8d, ax
     and     r8d, 0x1ff
+    shr     eax, 9
+    movzx   ecx, al                /* A */
     test    edx, 0x100
     jz      1f
     mov     r9, [r11 + C_p]
@@ -487,14 +478,13 @@ cmp     rdx, r8
 
 .macro CMPNUM opname, cc, guard
 .Lh_\opname:
-    mov     ecx, eax
     mov     edx, eax
-    mov     r8d, eax
-    shr     ecx, 18
-    and     ecx, 0xff
     and     edx, 0x1ff
-    shr     r8d, 9
+    ror     eax, 9                 /* C -> low 9 bits (stoke-verified) */
+    movzx   r8d, ax
     and     r8d, 0x1ff
+    shr     eax, 9
+    movzx   ecx, al                /* A */
     test    edx, 0x100
     jz      1f
     mov     r9, [r11 + C_p]
@@ -804,11 +794,10 @@ cmp     rdx, r8
     jmp     .Ldispatch
 
 .Lh_GETUPVAL:
-    mov     ecx, eax
     mov     edx, eax
-    shr     ecx, 18
-    and     ecx, 0xff
     and     edx, 0x1ff
+    ror     eax, 18                 /* A -> low byte (stoke-verified) */
+    movzx   ecx, al
     mov     r9, [r11 + C_upvals]
     mov     r9, [r9 + rdx*8]
     mov     eax, dword ptr [r9 + UV_slot]
