@@ -111,7 +111,8 @@ ljx_asm_run:
     mov     edx, eax
     shr     ecx, 18
     and     ecx, 0xff
-    and     edx, 0x1ff            /* B = range end */
+    and     edx, 0x1ff            /* B = count-1 */
+    add     edx, ecx               /* end = A + B */
     mov     r9, 0x7ff8000000000000
 .Lnil_loop:
     mov     [r12 + rcx*8], r9
@@ -328,8 +329,28 @@ cmp     rdx, r8
 6:
     mov     r8, [r12 + r8*8]
 7:
+    /* numeric fast compare: -0.0 == 0.0 true, NaN != NaN (oracle) */
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     1f
+    mov     r10, r8
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     1f
+    movq    xmm0, rdx
+    movq    xmm1, r8
+    comisd  xmm0, xmm1
+    setnp   r9b
+    sete    r10b
+    and     r9b, r10b
+    jmp     3f
+1:
     cmp     rdx, r8
     sete    r9b
+3:
     test    ecx, ecx
     jz      8f
     test    r9b, r9b
@@ -343,7 +364,7 @@ cmp     rdx, r8
     add     r13, 4
     jmp     .Ldispatch
 
-.macro CMPNUM opname, cc
+.macro CMPNUM opname, cc, guard
 .Lh_\opname:
     mov     ecx, eax
     mov     edx, eax
@@ -385,9 +406,13 @@ cmp     rdx, r8
     movq    xmm0, rdx
     movq    xmm1, r8
     comisd  xmm0, xmm1
+    .ifb    guard
+    \cc r9b
+    .else
     setnp   r10b
     \cc r9b
     and     r9b, r10b
+    .endif
     test    ecx, ecx
     jz      8f
     test    r9b, r9b
@@ -402,8 +427,8 @@ cmp     rdx, r8
     jmp     .Ldispatch
 .endm
 
-    CMPNUM LT, setb
-    CMPNUM LE, setbe
+    CMPNUM LT, setb, "np"
+    CMPNUM LE, setbe, ""
 
 .Lh_TEST:
     mov     ecx, eax
@@ -535,18 +560,26 @@ cmp     rdx, r8
     xorpd   xmm2, [rip + .Lsign]   /* -step */
     xorpd   xmm3, xmm3             /* zero */
     comisd  xmm2, xmm3
-    jbe     1f                     /* step >= 0 -> idx<=limit path */
+    ja      1f                     /* -step > 0 i.e. step < 0 */
+    jp      3f                     /* step NaN -> exit */
+    comisd  xmm2, xmm3
+    jp      3f
+    /* step == 0 -> exit (oracle: neither branch taken) */
+    jz      3f
+    /* step > 0: continue while idx <= limit */
+    movq    xmm2, rdx
+    movq    xmm3, r9
+    comisd  xmm2, xmm3
+    jp      3f
+    jbe     2f
+    jmp     3f
+1:
     /* step < 0: continue while idx >= limit */
     movq    xmm2, rdx
     movq    xmm3, r9
     comisd  xmm2, xmm3
+    jp      3f
     jae     2f
-    jmp     3f
-1:
-    movq    xmm2, rdx
-    movq    xmm3, r9
-    comisd  xmm2, xmm3
-    jbe     2f
     jmp     3f
 2:
     mov     [r12 + rcx*8 + 24], rdx /* R(A+3) := idx */
@@ -589,9 +622,10 @@ cmp     rdx, r8
     mov     r9, [r11 + C_p]
     mov     r8, [r9 + P_consts]
     mov     r8, [r8 + rdx*8]
-    mov     rdx, [r15 + L_gtab]
-    mov     rsi, [r12 + rcx*8]
-    mov     rdi, r15
+    mov     rdx, r8                /* key */
+    mov     rsi, [r15 + L_gtab]   /* t */
+    mov     rcx, [r12 + rcx*8]    /* v = base[A] */
+    mov     rdi, r15               /* L */
     sub     rsp, 32
     mov     [rsp], r11
     mov     [rsp + 8], r13
