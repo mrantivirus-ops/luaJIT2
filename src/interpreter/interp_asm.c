@@ -180,6 +180,36 @@ int ljxai_step(VMCtx *vm) {
         fprintf(stderr, "ljx: attempt to perform arithmetic on a non-number\n");
         return 2;
     }
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+    case OP_MOD: case OP_UNM: {
+        if (op == OP_UNM) {
+            double x;
+            if (num_coerce(base[b], &x)) {
+                base[a] = box_num(-x);
+                return 0;
+            }
+            vm->status = 1;
+            fprintf(stderr, "ljx: attempt to perform arithmetic on a non-number\n");
+            return 2;
+        }
+        double x, y;
+        if (num_coerce(rk(base,p->consts,b), &x) &&
+            num_coerce(rk(base,p->consts,c), &y)) {
+            double r;
+            switch (op) {
+            case OP_ADD: r = x + y; break;
+            case OP_SUB: r = x - y; break;
+            case OP_MUL: r = x * y; break;
+            case OP_DIV: r = x / y; break;
+            default: r = (y == 0) ? (0.0 / 0.0) : (x - floor(x / y) * y); break;
+            }
+            base[a] = box_num(r);
+            return 0;
+        }
+        vm->status = 1;
+        fprintf(stderr, "ljx: attempt to perform arithmetic on a non-number\n");
+        return 2;
+    }
     case OP_GETTABLE: {
         Value tv = base[b];
         if (val_tag(tv) == LJX_TAG_TAB) {
@@ -477,6 +507,33 @@ int ljxai_step(VMCtx *vm) {
         for (uint32_t k = 0; k < n; k++) { dst[k] = twin[k]; }
         vm->a_out = n;
         return 5;
+    }
+    case OP_FORPREP: {
+        double init, step;
+        if (num_coerce(base[a], &init) && num_coerce(base[a + 2], &step)) {
+            base[a] = box_num(init - step);
+            vm->pc = (uint32_t)((int32_t)vm->pc + insn_sbx(i));
+            return 0;
+        }
+        vm->status = 1;
+        fprintf(stderr, "ljx: 'for' initial value must be a number\n");
+        return 2;
+    }
+    case OP_FORLOOP: {
+        double idx, lim, st;
+        if (num_coerce(base[a], &idx) && num_coerce(base[a + 1], &lim) &&
+            num_coerce(base[a + 2], &st)) {
+            double d = idx + st;
+            base[a] = box_num(d);
+            if ((st > 0 && d <= lim) || (st < 0 && d >= lim)) {
+                base[a + 3] = base[a];
+                vm->pc = (uint32_t)((int32_t)vm->pc + insn_sbx(i));
+            }
+            return 0;
+        }
+        vm->status = 1;
+        fprintf(stderr, "ljx: 'for' control values must be numbers\n");
+        return 2;
     }
     default:
         vm->status = 1;
