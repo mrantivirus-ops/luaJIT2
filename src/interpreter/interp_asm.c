@@ -374,10 +374,12 @@ int ljxai_step(VMCtx *vm) {
             sub.cl = cl;
             sub.pc = 0;
             sub.callwin = win;
-            sub.rbx_save = vm->rbx_save;
-            sub.r15_save = vm->r15_save;
+            /* pin L->top above the callee window so GC sees the frame
+             * (regs above L->top are not scanned otherwise) */
+            uint32_t savedtop = vm->L->top;
+            vm->L->top = (uint32_t)((win + 1 + cp->framesize) - vm->stack);
             int rc = ljx_asm_run(&sub, win);
-            if (getenv("LJX_TRACE")) fprintf(stderr, "[child rc=%d aout=%u got-path]\n", rc, sub.a_out);
+            vm->L->top = savedtop;
             if (rc != 0) { vm->status = 1; return 2; }
             /* fixed results: nil-fill from got count; multret: top=a+got */
             uint32_t got = sub.a_out;  /* see below: callee reports nres */
@@ -464,7 +466,10 @@ int ljxai_step(VMCtx *vm) {
         sub.cl = cl2;
         sub.pc = 0;
         sub.callwin = twin;
+        uint32_t savedtop = vm->L->top;
+        vm->L->top = (uint32_t)((twin + cl2->p->framesize) - vm->stack);
         int rc = ljx_asm_run(&sub, twin);
+        vm->L->top = savedtop;
         if (rc != 0) { vm->status = 1; return 2; }
         uint32_t n = sub.a_out;
         ljx_upval_close(vm->L, (uint32_t)(vm->base - vm->stack));
@@ -500,6 +505,7 @@ int ljx_exec_asm(lua_State *L, Closure *cl) {
     vm.cl = cl;
     vm.pc = 0;
     vm.callwin = win;
+    L->top = (uint32_t)((win + 1 + p->framesize) - L->stack);
     int rc = ljx_asm_run(&vm, win);
     L->top = 0;
     return rc;
