@@ -73,21 +73,29 @@ static int mpush(MarkStack *ms, GCobj *o, uint32_t phase) {
 static void mark(lua_State *L, MarkStack *ms, Value v);
 
 /* returns the scan position for the next call; the node array may be
- * reallocated during the scan, so no pointers into it are held */
+ * reallocated during the scan, so no pointers into it are held.
+ * Values that cannot reference GC objects (numbers, nil, booleans) are
+ * filtered inline; only pointer-tagged values reach mark() */
+static bool mark_maybe(lua_State *L, MarkStack *ms, Value v) {
+    if (val_isnum(v) || v < (Value)0x7ffb000000000000ULL) { return false; }
+    mark(L, ms, v);
+    return true;
+}
+
 static uint32_t mark_table_children(lua_State *L, MarkStack *ms, Table *t,
                                     uint32_t idx) {
     (void)L;
     while (idx < t->asize) {
         Value av = t->array[idx];
         idx++;
-        mark(L, ms, av);
+        mark_maybe(L, ms, av);
     }
     if (t->hmask == 0) { return idx; }
     uint32_t hi = idx - t->asize;
     while (hi <= t->hmask) {
         if (t->ctrl[hi] != 0) {
-            mark(L, ms, t->hkeys[hi]);
-            mark(L, ms, t->hvals[hi]);
+            mark_maybe(L, ms, t->hkeys[hi]);
+            mark_maybe(L, ms, t->hvals[hi]);
         }
         hi++;
         idx = t->asize + hi;

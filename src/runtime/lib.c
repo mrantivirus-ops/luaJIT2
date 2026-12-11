@@ -5,6 +5,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <float.h>
 #include <inttypes.h>
 #include <ctype.h>
 
@@ -42,8 +43,23 @@ static bool arg_num(const CArgs *a, uint32_t i, double *out) {
     return false;
 }
 
-/* number -> string with Lua 5.1's integral short form and %.14g */
+/* number -> string with Lua 5.1's integral short form and %.14g;
+ * NaN and infinities are literal "nan"/"inf" so the sign bit of the
+ * canonical NaN-boxed pattern (always set by the tag scheme) does not
+ * leak into the output */
 static int fmt_num(double d, char *buf, size_t bufsz) {
+    if (d != d) {
+        return snprintf(buf, bufsz, "nan");
+    }
+    if (d == 0.0 && copysign(1.0, d) < 0.0) {
+        return snprintf(buf, bufsz, "-0");
+    }
+    if (d > DBL_MAX) {
+        return snprintf(buf, bufsz, "inf");
+    }
+    if (d < -DBL_MAX) {
+        return snprintf(buf, bufsz, "-inf");
+    }
     if (d == (double)(int64_t)d && fabs(d) < 1e15) {
         return snprintf(buf, bufsz, "%" PRId64, (int64_t)d);
     }
@@ -223,7 +239,11 @@ static int cf_format(CArgs *a) {
             if (!arg_num(a, ai, &d)) { return -1; }
             char nb[64];
             int nl;
-            if (conv == 'f' && sl == 1) {
+            if (d != d) {
+                /* the boxed canonical NaN carries the sign bit; glibc
+                 * would print -nan, LuaJIT prints nan */
+                nl = snprintf(nb, sizeof nb, "nan");
+            } else if (conv == 'f' && sl == 1) {
                 nl = snprintf(nb, sizeof nb, "%f", d);
             } else if (conv == 'f' && sl == 3 && spec[1] == '.' &&
                        spec[2] >= '0' && spec[2] <= '9') {

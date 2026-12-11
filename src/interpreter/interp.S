@@ -23,6 +23,16 @@
     .text
     .intel_syntax noprefix
 
+/* inline dispatch: handlers tail-replicate this instead of jmp .Ldispatch */
+.macro NEXT
+    mov     eax, dword ptr [r13]
+    mov     edx, eax
+    shr     edx, 26
+    add     r13, 4
+    lea     rcx, [rip + .Ldispatch_table]
+    jmp     qword ptr [rcx + rdx*8]
+.endm
+
 /* opcodes (src/ljx.h enum order; verified) */
 #define OP_MOVE      0
 #define OP_LOADK     1
@@ -91,7 +101,7 @@ ljx_asm_run:
     movzx   ecx, al
     mov     r8, [r12 + rdx*8]
     mov     [r12 + rcx*8], r8
-    jmp     .Ldispatch
+    NEXT
 
 .Lh_LOADK:
     mov     edx, eax
@@ -102,7 +112,7 @@ ljx_asm_run:
     mov     r8, [r9 + P_consts]
     mov     r8, [r8 + rdx*8]
     mov     [r12 + rcx*8], r8
-    jmp     .Ldispatch
+    NEXT
 
 .Lh_LOADNIL:
     mov     edx, eax
@@ -135,7 +145,7 @@ ljx_asm_run:
     test    edx, edx
     jz      .Ldispatch
     add     r13, 4
-    jmp     .Ldispatch
+    NEXT
 
 /* ---- arithmetic fast paths ----
  * val_isnum(v): ((uint32)(v>>32) ^ 0x80000000) < 0xFFF80000 */
@@ -182,15 +192,11 @@ ljx_asm_run:
     movq    xmm1, r8
     \insn
     movq    rdx, xmm0
-    mov     r10, rdx
-    shr     r10, 32
-    xor     r10d, 0x80000000
-    cmp     r10d, 0xFFF80000
-    jb      8f
-    mov     rdx, 0xfff8000000000000
-8:
+    /* raw SSE results are always isnum-boxed: finite -> number, qNaN keeps
+     * the 0xfff8 pattern (val_isnum true, matches the oracle's val_canon
+     * which only rewrites patterns already in the tag range) */
     mov     [r12 + rcx*8], rdx
-    jmp     .Ldispatch
+    NEXT
 .endm
 
     ARITH2 "ADD", "addsd xmm0, xmm1"
@@ -247,7 +253,7 @@ ljx_asm_run:
     mov     rdx, 0xfff8000000000000
 8:
     mov     [r12 + rcx*8], rdx
-    jmp     .Ldispatch
+    NEXT
 
 
 /* GETTABLE fast path: array part, integer key 1..asize (hot in
@@ -304,7 +310,7 @@ ljx_asm_run:
     mov     rdx, [r8 + 48]          /* t->array */
     mov     rax, [rdx + r9*8 - 8]
     mov     [r12 + rcx*8], rax
-    jmp     .Ldispatch
+    NEXT
 
 .Lh_SETTABLE:
     mov     ecx, eax
@@ -368,7 +374,7 @@ ljx_asm_run:
     mov     rdx, [r9 + 48]
     mov     [rdx + rax*8 - 8], r8
     add     qword ptr [r9 + 24], 1
-    jmp     .Ldispatch
+    NEXT
 
 .Lh_UNM:
     mov     edx, eax
@@ -392,7 +398,7 @@ ljx_asm_run:
     mov     rdx, 0xfff8000000000000
 8:
     mov     [r12 + rcx*8], rdx
-    jmp     .Ldispatch
+    NEXT
 
 .Lh_NOT:
     mov     edx, eax
@@ -411,7 +417,7 @@ cmp     rdx, r8
     mov     r9, 0x7ffa000000000000
 2:
     mov     [r12 + rcx*8], r9
-    jmp     .Ldispatch
+    NEXT
 
 /* ---- comparisons ---- */
 .Lh_EQ:
@@ -467,14 +473,14 @@ cmp     rdx, r8
     jz      8f
     test    r9b, r9b
     jz      9f
-    jmp     .Ldispatch
+    NEXT
 8:
     test    r9b, r9b
     jnz     9f
-    jmp     .Ldispatch
+    NEXT
 9:
     add     r13, 4
-    jmp     .Ldispatch
+    NEXT
 
 .macro CMPNUM opname, cc, guard
 .Lh_\opname:
@@ -528,14 +534,14 @@ cmp     rdx, r8
     jz      8f
     test    r9b, r9b
     jz      9f
-    jmp     .Ldispatch
+    NEXT
 8:
     test    r9b, r9b
     jnz     9f
-    jmp     .Ldispatch
+    NEXT
 9:
     add     r13, 4
-    jmp     .Ldispatch
+    NEXT
 .endm
 
     CMPNUM LT, setb, "np"
@@ -560,10 +566,10 @@ cmp     rdx, r8
 1:
     cmp     r9, rdx                /* isfalse != C ? skip */
     jne     2f
-    jmp     .Ldispatch
+    NEXT
 2:
     add     r13, 4
-    jmp     .Ldispatch
+    NEXT
 
 .Lh_TESTSET:
     mov     ecx, eax
@@ -587,10 +593,10 @@ cmp     rdx, r8
     cmp     r9, r8
     jne     2f
     mov     [r12 + rcx*8], rdx
-    jmp     .Ldispatch
+    NEXT
 2:
     add     r13, 4
-    jmp     .Ldispatch
+    NEXT
 
 .Lh_JMP:
     mov     edx, eax
@@ -598,7 +604,7 @@ cmp     rdx, r8
     sub     edx, 0x1ffff           /* bias */
     movsxd  rdx, edx
     lea     r13, [r13 + rdx*4]
-    jmp     .Ldispatch
+    NEXT
 
 /* ---- numeric for ---- */
 .macro SGNJMPFIELD target
@@ -637,7 +643,7 @@ cmp     rdx, r8
     mov     [r12 + rcx*8], rdx
     SGNJMPFIELD .Ldispatch
     lea     r13, [r13 + rdx*4]
-    jmp     .Ldispatch
+    NEXT
 
 .Lh_FORLOOP:
     mov     ecx, eax
@@ -697,7 +703,7 @@ cmp     rdx, r8
     SGNJMPFIELD .Ldispatch
     lea     r13, [r13 + rdx*4]
 3:
-    jmp     .Ldispatch
+    NEXT
 
 /* ---- globals / upvalues ---- */
 .Lh_GETGLOBAL:
@@ -753,7 +759,7 @@ cmp     rdx, r8
     mov     r10, [r9 + 72]         /* hvals */
     mov     rax, [r10 + rsi*8]
     mov     [r12 + rcx*8], rax
-    jmp     .Ldispatch
+    NEXT
 5:
     /* miss: fall back to ljx_tab_get (metatable, absent -> NIL) */
     sub     rsp, 32
@@ -769,7 +775,7 @@ cmp     rdx, r8
     mov     r13, [rsp + 16]
     add     rsp, 32
     mov     [r12 + rcx*8], rax
-    jmp     .Ldispatch
+    NEXT
 
 .Lh_SETGLOBAL:
     mov     ecx, eax
@@ -791,7 +797,7 @@ cmp     rdx, r8
     mov     r11, [rsp]
     mov     r13, [rsp + 8]
     add     rsp, 32
-    jmp     .Ldispatch
+    NEXT
 
 .Lh_GETUPVAL:
     mov     edx, eax
@@ -810,7 +816,7 @@ cmp     rdx, r8
     mov     rax, [r9 + UV_val]
 2:
     mov     [r12 + rcx*8], rax
-    jmp     .Ldispatch
+    NEXT
 
 /* ---------- slow path: one full instruction through C ---------- */
 .Lslow:
@@ -851,7 +857,7 @@ cmp     rdx, r8
     mov     rcx, [r11 + C_p]
     mov     rcx, [rcx + P_insns]
     lea     r13, [rcx + rdx*4]
-    jmp     .Ldispatch
+    NEXT
 
 .Lnewframe:
     /* save the caller frame record, then switch */
@@ -870,7 +876,7 @@ cmp     rdx, r8
     mov     [rax + VM_PC], rdx
     lea     rcx, [r12 - 8]           /* callwin = newbase - 1 */
     mov     [rax + 80], rcx
-    jmp     .Ldispatch
+    NEXT
 .Lret5:
     /* RETURN handled in C: results copied, upvalues closed; exit frame */
     xor     eax, eax
