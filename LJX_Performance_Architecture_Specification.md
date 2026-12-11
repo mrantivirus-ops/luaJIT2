@@ -1889,6 +1889,959 @@ The source proposal cited the following LuaJIT materials as architectural backgr
 | W^X | Memory policy preventing simultaneous write and execute permission |
 | Tier 0 / Tier 1 / Tier 2 | Interpreter, baseline native basic-block compiler, optimizing tracing JIT |
 
+# 25. Runtime Profiling and Feedback-Directed Optimization
+
+## 25.1 Purpose and Design Goals
+
+LJX introduces a unified runtime profiling and feedback-directed optimization subsystem.
+
+Its purpose is to collect information about actual program execution and use that information to guide optimization decisions throughout the existing execution architecture.
+
+The system extends the existing hotness counters, quickening cells, inline caches, trace recorder, optimization pipeline, and PGO infrastructure. It does not replace any of them.
+
+The central objective is to ensure that LJX spends optimization effort on the operations, functions, branches, and execution paths that provide the greatest expected performance improvement.
+
+### Primary goals
+
+- Collect accurate information about frequently executed code.
+- Identify stable runtime types and value distributions.
+- Identify frequently executed branches and their probabilities.
+- Identify profitable function-call and inlining opportunities.
+- Identify repeated table access patterns.
+- Measure allocation behavior and object lifetime characteristics.
+- Measure trace quality, guard failures, side exits, and deoptimization frequency.
+- Predict whether additional optimization is likely to repay its compilation cost.
+- Adapt compilation thresholds and specialization decisions to observed workloads.
+- Keep profiling overhead sufficiently low that profiling does not materially damage execution performance.
+- Preserve exact Lua 5.1.5 semantics regardless of profile accuracy or availability.
+
+### Design invariants
+
+1. Runtime profiling is advisory and MUST NOT determine program semantics.
+2. Incorrect, incomplete, stale, or unavailable profile information MUST NOT cause incorrect execution.
+3. Every optimization based on speculative runtime information MUST retain the necessary guards, dependencies, and fallback behavior.
+4. Profile collection MUST NOT retain otherwise unreachable Lua objects.
+5. Profiling data MUST have bounded memory consumption.
+6. Profile updates MUST respect the single-thread ownership model of each `lua_State`.
+7. Profiling overhead MUST be independently measurable.
+8. Every feedback-directed optimization MUST remain compatible with snapshots, OSR, deoptimization, and code-cache invalidation.
+
+## 25.2 Profiling Architecture
+
+Runtime profiling is implemented as a subsystem attached to the existing per-runtime prototype sidecars and JIT state.
+
+The profiling system consists of five logical components:
+
+| Component | Responsibility |
+|---|---|
+| Profile Collector | Collect runtime observations and execution counters |
+| Profile Store | Maintain bounded profile data associated with prototypes and execution sites |
+| Profile Analyzer | Derive stable characteristics, probabilities, and confidence estimates |
+| Optimization Feedback Interface | Deliver profile information to existing compiler and optimizer components |
+| Optimization Evaluator | Measure the effectiveness and profitability of previous optimization decisions |
+
+### 25.2.1 Data flow
+
+```text
+Interpreter / Tier 1 / Tier 2
+             |
+             v
+       Profile Collector
+             |
+             v
+         Profile Store
+             |
+             v
+       Profile Analyzer
+             |
+             v
+   Optimization Feedback Interface
+             |
+       +-----+------+
+       |            |
+       v            v
+  Tier 1 Compiler  Tier 2 Optimizer
+       |            |
+       +-----+------+
+             |
+             v
+     Native Code Generation
+             |
+             v
+    Optimization Evaluator
+             |
+             v
+       Profile Collector
+```
+
+The feedback loop is continuous but bounded.
+
+The collector does not require expensive global analysis after every observation. Updates occur locally, while aggregation and analysis occur at defined execution boundaries, compilation requests, or profiling intervals.
+
+### 25.2.2 Ownership
+
+- Prototype-specific profile data belongs to the corresponding per-runtime sidecar.
+- Coroutine-specific measurements belong to the owning runtime state.
+- JIT optimization results belong to the corresponding native block or trace descriptors.
+- Process-wide immutable profiling metadata may be shared.
+- Mutable profile state is not shared between independently executing `lua_State` instances by default.
+
+The implementation MUST NOT introduce locks into ordinary VM operations merely to update profiling information.
+
+## 25.3 Runtime Instrumentation
+
+Profiling instrumentation is placed at selected execution points.
+
+The implementation supports three instrumentation levels.
+
+| Level | Description | Intended use |
+|---|---|---|
+| Level 0 | Minimal hotness and execution counters | Normal execution |
+| Level 1 | Selected type, branch, call, table, and allocation observations | Adaptive optimization |
+| Level 2 | Detailed diagnostic profiling and optimization telemetry | Development, tuning, and benchmarking |
+
+Level 0 is always available.
+
+Level 1 is enabled selectively for sites where additional information can materially improve optimization decisions.
+
+Level 2 is explicitly opt-in and MUST NOT impose its full overhead on ordinary release execution.
+
+### 25.3.1 Instrumentation locations
+
+The collector MAY instrument:
+
+- Function entries.
+- Basic-block entries.
+- Loop backedges.
+- Conditional branch outcomes.
+- Arithmetic operations selected for specialization.
+- Table and global accesses.
+- Function call sites.
+- Allocation paths.
+- Inline-cache hits and misses.
+- Trace guard failures.
+- Side-trace exits.
+- Native block and trace entries.
+- Deoptimization events.
+
+Profiling MUST NOT require instrumentation of every bytecode instruction during ordinary execution.
+
+### 25.3.2 Counter representation
+
+Counters use compact, bounded representations.
+
+The default implementation uses saturating integer counters. Frequently updated counters may use sampling or batched updates where this reduces overhead.
+
+A counter MUST NOT wrap around and accidentally classify cold code as extremely hot.
+
+Counters may be reset, decayed, or replaced when the profiling epoch changes.
+
+## 25.4 Runtime Type Profiling
+
+Type profiling tracks the actual types observed at selected bytecode and IR execution sites.
+
+This information is especially useful for adaptive specialization and trace compilation.
+
+### 25.4.1 Observed categories
+
+The profiler distinguishes:
+
+- Nil.
+- Boolean.
+- Number.
+- String.
+- Table.
+- Lua closure.
+- C function.
+- Userdata.
+- Thread.
+- CData, when enabled.
+- Unknown or mixed values.
+
+Numeric observations MAY additionally track:
+
+- Integral versus non-integral values.
+- Exactly representable integer ranges.
+- Positive and negative values.
+- Whether observed values are frequently within specific ranges.
+- NaN and infinity observations where relevant.
+
+Numeric subcategories are optimization information only. They MUST NOT change Lua's default floating-point number semantics.
+
+### 25.4.2 Type profile states
+
+A profiling site can transition through:
+
+```text
+EMPTY
+  |
+  v
+MONOMORPHIC
+  |
+  v
+POLYMORPHIC
+  |
+  v
+MEGAMORPHIC
+```
+
+Definitions:
+
+- EMPTY: No meaningful observations have been collected.
+- MONOMORPHIC: One observed type or specialization dominates.
+- POLYMORPHIC: A small number of recurring types or specializations are observed.
+- MEGAMORPHIC: A large or unstable collection of types is observed.
+
+The exact polymorphic capacity is an implementation parameter.
+
+Megamorphic sites MUST stop accumulating unbounded specialization entries.
+
+### 25.4.3 Optimization integration
+
+Type profiles inform:
+
+- Numeric specialization.
+- Guard placement.
+- Unboxing decisions.
+- Inline-cache configuration.
+- Call-target specialization.
+- Trace recording priorities.
+- Selective devirtualization.
+- Register representation selection.
+
+Profiles do not replace runtime guards.
+
+A previously stable type distribution can change at any time.
+
+## 25.5 Branch Profiling
+
+The profiler records conditional branch behavior.
+
+For selected branches, it tracks:
+
+- Taken count.
+- Not-taken count.
+- Total executions.
+- Recent branch distribution.
+- Profile confidence.
+- Whether branch behavior has changed significantly.
+
+The analyzer derives an estimated branch probability:
+
+\[
+P(\text{taken}) =
+\frac{N_{\text{taken}}}
+{N_{\text{taken}}+N_{\text{not-taken}}}
+\]
+
+When insufficient observations exist, the analyzer marks the estimate as low confidence rather than treating it as reliable.
+
+### 25.5.1 Optimization applications
+
+Branch profiles inform:
+
+- Native block layout.
+- Trace selection.
+- Likely-path placement.
+- Unlikely-path separation.
+- Conditional instruction selection.
+- Guard ordering.
+- Side-trace compilation priorities.
+
+The compiler SHOULD place frequently executed paths along efficient control-flow routes while keeping uncommon exits compact.
+
+Branch probability information MUST NOT be used to eliminate a branch unless an independent semantic proof or valid runtime guard establishes that elimination is safe.
+
+## 25.6 Call-Site Profiling
+
+Call-site profiling identifies frequently executed functions and their observed targets.
+
+Each selected call site may track:
+
+- Invocation count.
+- Observed Lua closure targets.
+- Observed C function targets.
+- Target frequency distribution.
+- Call-target stability.
+- Recursive call behavior.
+- Calls that frequently cross the Lua/C boundary.
+- Calls that repeatedly fail speculative specialization.
+
+### 25.6.1 Call-site classifications
+
+| Classification | Meaning |
+|---|---|
+| Monomorphic | One dominant target |
+| Polymorphic | A small number of recurring targets |
+| Megamorphic | Many targets or unstable target distribution |
+| Recursive | Calls repeatedly enter the same recursive function family |
+| Unknown | Target characteristics are unavailable or unreliable |
+
+Object identity information MUST use lifetime-safe identifiers, handles, or properly invalidated references. A profile MUST NOT keep a function alive solely because it was previously observed at a call site.
+
+### 25.6.2 Optimization applications
+
+Call-site profiles inform:
+
+- Direct-call specialization.
+- Selective Lua-function inlining.
+- Builtin expansion.
+- Call-target guard placement.
+- Devirtualization.
+- Tail-call optimization opportunities.
+- Frame setup specialization.
+- Tier 2 recording decisions.
+
+Inlining decisions MUST consider more than call frequency.
+
+The optimizer also accounts for function size, expected code growth, recursion, guard requirements, trace length, deoptimization cost, and expected remaining execution.
+
+A frequently called function is not automatically profitable to inline.
+
+## 25.7 Table-Access Profiling
+
+Table profiling tracks repeated access patterns and structural stability.
+
+The profiler MAY record:
+
+- Integer-key versus non-integer-key access.
+- String-key access.
+- Frequently recurring key identities.
+- Array-part versus hash-part access.
+- Read/write ratios.
+- Storage-generation changes.
+- Metatable changes.
+- Cache hit/miss frequency.
+- Repeated accesses to the same table identity.
+- Structural stability of commonly accessed tables.
+
+### 25.7.1 Structural profiling
+
+LJX may identify tables that exhibit stable structural layouts.
+
+This information can help decide when to use:
+
+- Direct-slot lookup.
+- Existing inline caches.
+- Small polymorphic access caches.
+- Optional structural descriptors.
+- Generic hash-table lookup.
+
+This subsystem does not require a global hidden-class object model.
+
+Structural profiling extends the existing per-table generation and inline-cache architecture.
+
+### 25.7.2 Invalidation
+
+Any cached table-access assumption MUST remain protected by the appropriate table identity, storage generation, metatable epoch, and other required dependencies.
+
+Profile information alone never grants permission for unchecked table access.
+
+When a table becomes structurally unstable, the profiler records that change and the optimizer may reduce specialization.
+
+## 25.8 Allocation Profiling
+
+Allocation profiling identifies the memory behavior of running programs.
+
+The profiler tracks:
+
+- Allocation count.
+- Allocated bytes.
+- Allocation size distribution.
+- Object-type distribution.
+- Nursery allocation frequency.
+- Promotion frequency.
+- Approximate object survival rates.
+- Large-object allocation frequency.
+- Allocation-triggered collection frequency.
+- GC time attributable to relevant allocation workloads.
+
+### 25.8.1 Object-lifetime analysis
+
+The collector's existing generational information is used to estimate lifetime distributions.
+
+For example:
+
+- Objects that usually die during their first young collection are short-lived.
+- Objects that survive several young collections are longer-lived.
+- Objects frequently promoted into the old generation are candidates for long-lived classification.
+
+The system MUST avoid maintaining an expensive per-object profiling record for every allocation.
+
+Sampling, generation statistics, and aggregated object-type counters are preferred.
+
+### 25.8.2 Optimization applications
+
+Allocation profiles inform:
+
+- Inline allocation decisions.
+- Escape-analysis priorities.
+- Virtual-object optimization priorities.
+- Allocation sinking opportunities.
+- Allocation fast-path tuning.
+- Nursery sizing experiments.
+- GC scheduling and collection policy tuning.
+
+Allocation profiles may influence collector policy parameters, but they MUST NOT weaken write barriers, root visibility, finalizer semantics, or weak-reference correctness.
+
+## 25.9 JIT and Optimization-Quality Profiling
+
+LJX must measure the quality of its own optimizations.
+
+A compiled trace is not necessarily profitable merely because it executes natively.
+
+The profiler records information about native execution and optimization effectiveness.
+
+### 25.9.1 Required measurements
+
+For each relevant native block or trace:
+
+- Compilation time.
+- Generated code size.
+- Execution count.
+- Estimated execution frequency.
+- Guard count.
+- Guard failure frequency.
+- Side-exit frequency.
+- Side-trace attachment count.
+- Deoptimization count.
+- Time or sampled cost spent in native execution.
+- Time spent in compilation and recording.
+- Code-cache pressure attributable to the fragment.
+
+### 25.9.2 Trace effectiveness
+
+The analyzer estimates how effectively a trace remains on its intended execution path.
+
+For example:
+
+A trace with a high execution count and very few guard failures is potentially a good candidate for further optimization.
+
+A trace that repeatedly exits because its assumptions do not hold may need:
+
+- Broader specialization.
+- A different trace shape.
+- A side trace.
+- Reduced specialization.
+- Generic fallback execution.
+
+Repeated guard failures MUST NOT cause unlimited recompilation.
+
+### 25.9.3 Optimization effectiveness records
+
+Every major optimization MAY produce an effectiveness record containing:
+
+| Field | Description |
+|---|---|
+| Optimization ID | Identifies the applied transformation |
+| Target | Block, trace, function, or site |
+| Compilation cost | Time or estimated cycles spent compiling |
+| Code growth | Additional generated native code |
+| Expected benefit | Estimated execution savings |
+| Observed benefit | Measured or sampled execution improvement |
+| Invalidations | Number of relevant dependency invalidations |
+| Exit behavior | Guard failures and deoptimizations |
+| Decision | Retain, refine, reduce, or abandon specialization |
+
+These records allow later optimization decisions to account for the actual behavior of previous decisions.
+
+## 25.10 Profile Analysis and Confidence
+
+Raw counters are not sufficient for reliable decisions.
+
+The Profile Analyzer derives higher-level information from collected observations.
+
+Each analyzed profile MAY include:
+
+- Total observation count.
+- Recent observation count.
+- Long-term observation count.
+- Distribution estimates.
+- Confidence classification.
+- Stability classification.
+- Last-update epoch.
+- Observation decay information.
+- Known invalidation state.
+
+### 25.10.1 Profile stability
+
+A profile is considered stable when its observed characteristics remain sufficiently consistent across multiple observation intervals.
+
+Stability is evaluated independently for each profiling category.
+
+A stable type profile does not imply a stable branch profile or stable call-target profile.
+
+The analyzer MUST distinguish:
+
+- Consistently stable behavior.
+- Recently changed behavior.
+- Highly variable behavior.
+- Insufficiently observed behavior.
+
+### 25.10.2 Confidence
+
+The profiler MUST NOT treat a small number of observations as definitive.
+
+Confidence depends on observation volume, distribution concentration, recent changes, and the particular profiling category.
+
+A high-confidence profile can justify stronger optimization prioritization.
+
+It cannot eliminate the requirement for guards when an optimization remains speculative.
+
+## 25.11 Profile-Guided Optimization Integration
+
+The Optimization Feedback Interface exposes analyzed profile information to the existing Tier 1 and Tier 2 compilation pipelines.
+
+It does not introduce an independent compiler or replace the existing optimization pipeline.
+
+### 25.11.1 Tier 1 integration
+
+Tier 1 may use profile information for:
+
+- Block compilation prioritization.
+- Simple type-specialized lowering.
+- Frequently used call-site selection.
+- Inline-cache configuration.
+- Branch layout.
+- Local optimization selection.
+
+Tier 1 MUST preserve its low compilation-latency objective.
+
+Expensive profile analysis MUST NOT become a mandatory part of every Tier 1 compilation.
+
+### 25.11.2 Tier 2 integration
+
+Tier 2 may use profile information for:
+
+- Root trace recording priorities.
+- Side-trace selection.
+- Selective inlining.
+- Guard placement and ordering.
+- Loop optimization priorities.
+- Type specialization.
+- Range-analysis priorities.
+- Escape-analysis priorities.
+- Scalar replacement opportunities.
+- Code layout.
+- Recompilation decisions.
+
+The recorder's actual execution observations remain authoritative for the path being recorded.
+
+External profile data is supporting evidence, not a substitute for recording and validating the current execution path.
+
+### 25.11.3 Optimization selection
+
+The optimizer uses profile information to prioritize passes and compilation work.
+
+An expensive optimization is considered when:
+
+1. The target is sufficiently hot.
+2. The profile indicates a relevant opportunity.
+3. The expected runtime savings justify compilation cost.
+4. Code growth remains within the applicable budget.
+5. The transformation can preserve the existing semantic and deoptimization contracts.
+
+An optimization that cannot demonstrate a plausible benefit SHOULD be skipped.
+
+## 25.12 Adaptive Optimization Policies
+
+LJX uses adaptive policies to adjust optimization decisions according to observed execution behavior.
+
+The policies operate above the existing compilation mechanisms. They do not change the established execution tiers.
+
+### 25.12.1 Compilation thresholds
+
+Compilation thresholds may adapt to:
+
+- Observed execution frequency.
+- Recent hotness growth.
+- Profile stability.
+- Expected remaining execution.
+- Compilation latency.
+- Previous recording aborts.
+- Previous trace effectiveness.
+- Code-cache pressure.
+- Memory pressure.
+
+The existing hotness controller remains responsible for execution-tier transitions.
+
+The profiling subsystem supplies better information to that controller.
+
+### 25.12.2 Specialization thresholds
+
+Specialization thresholds may adapt to:
+
+- Type concentration.
+- Call-target stability.
+- Cache hit rates.
+- Guard failure rates.
+- Megamorphic behavior.
+- Repeated invalidations.
+
+The system SHOULD avoid creating specialized code for behavior that is too unstable to repay its additional guards and code size.
+
+### 25.12.3 Hysteresis
+
+Adaptive decisions MUST use hysteresis.
+
+A profile should not repeatedly alternate between specialization and generic execution because of small short-term changes.
+
+The controller uses:
+
+- Separate activation and deactivation criteria.
+- Minimum observation intervals.
+- Cooldown periods after failed compilation.
+- Bounded specialization counts.
+- Profile confidence thresholds.
+
+This reduces optimization oscillation and repeated compilation waste.
+
+## 25.13 Optimization Profitability Model
+
+The profiler provides data to a profitability estimator.
+
+A conceptual profitability model is:
+
+\[
+S_{\text{expected}} =
+N_{\text{remaining}}
+\cdot
+(C_{\text{old}}-C_{\text{new}})
+-
+C_{\text{compile}}
+-
+C_{\text{record}}
+-
+C_{\text{maintenance}}
+\]
+
+Where:
+
+- \(N_{\text{remaining}}\) is the estimated remaining execution count.
+- \(C_{\text{old}}\) is the estimated execution cost before optimization.
+- \(C_{\text{new}}\) is the estimated execution cost after optimization.
+- \(C_{\text{compile}}\) is compilation cost.
+- \(C_{\text{record}}\) is recording and analysis cost.
+- \(C_{\text{maintenance}}\) estimates additional guard, invalidation, and code-cache costs.
+
+The model is an estimate, not a proof of performance.
+
+The implementation MUST account for uncertainty in its estimates.
+
+A compilation request SHOULD be rejected or deferred when its expected benefit is insufficient to justify its total cost.
+
+### 25.13.1 Reoptimization
+
+Already-compiled code may be reconsidered when:
+
+- Its profile changes significantly.
+- It repeatedly exits through the same guard.
+- Its assumptions become unstable.
+- A new optimization opportunity is identified.
+- Its previous optimization is no longer profitable.
+
+Reoptimization MUST remain bounded.
+
+The existing valid native fragment or a valid lower execution tier remains available until replacement code is fully verified and published.
+
+## 25.14 Profile Persistence and Reuse
+
+LJX MAY support exporting and importing runtime profiles.
+
+Persistent profiles allow repeated executions of the same program to benefit from previously observed workload characteristics.
+
+This feature is optional and must not become a requirement for normal VM execution.
+
+### 25.14.1 Profile identity
+
+A persistent profile must identify the program information to which it belongs.
+
+The identity MAY include:
+
+- Prototype format version.
+- Source or bytecode content fingerprint.
+- Prototype structure fingerprint.
+- Profiling schema version.
+- Relevant runtime semantic version.
+- Optional platform and target metadata.
+
+A profile that does not match its target MUST be rejected or selectively discarded.
+
+### 25.14.2 Profile contents
+
+Persistent profiles may contain:
+
+- Execution frequency estimates.
+- Type distributions.
+- Branch probabilities.
+- Call-target classifications.
+- Table-access characteristics.
+- Allocation statistics.
+- Optimization effectiveness history.
+
+Profiles MUST NOT directly restore executable addresses, native code pointers, GC pointers, stale runtime object identities, or unverified optimization assumptions.
+
+### 25.14.3 Trust and validation
+
+Persistent profiles are optimization hints and MUST be treated as untrusted input.
+
+The loader validates:
+
+- Format version.
+- File bounds and lengths.
+- Record counts.
+- Checksums.
+- Prototype identity.
+- Enum and state ranges.
+- Numeric counter bounds.
+- Resource limits.
+
+Corrupt or incompatible profile data MUST fail safely without preventing normal program execution.
+
+## 25.15 Profiling Overhead and Resource Control
+
+Profiling must not become a significant execution bottleneck.
+
+The collector therefore uses bounded instrumentation, selective observation, and adaptive sampling.
+
+### 25.15.1 Overhead controls
+
+The implementation supports:
+
+- Saturating counters.
+- Counter sampling.
+- Batched counter updates.
+- Selective instrumentation.
+- Fixed-size polymorphic profile entries.
+- Bounded site counts.
+- Lazy profile creation.
+- Profile epoch resets.
+- Periodic aggregation.
+- Optional diagnostic profiling.
+
+Profile data MUST be stored separately from canonical immutable bytecode.
+
+### 25.15.2 Memory budgets
+
+The profiling subsystem has configurable limits for:
+
+- Total profile memory.
+- Per-prototype profile memory.
+- Per-site specialization entries.
+- Maximum polymorphic cases.
+- Maximum stored call targets.
+- Diagnostic record retention.
+- Persistent profile size.
+
+When a limit is reached, the system reduces detail, stops collecting low-value observations, or discards stale profiles.
+
+It MUST NOT grow profiling memory without bound.
+
+### 25.15.3 Profiling disablement
+
+Profiling can be reduced or disabled for a running state, subject to the requirements of active compilation and execution.
+
+Disabling optional profiling MUST NOT invalidate otherwise valid native code.
+
+Minimal execution hotness information may remain active where necessary for the established tiering policy.
+
+## 25.16 Concurrency and State Isolation
+
+The profiling architecture follows Section 18.
+
+A `lua_State` is owned by one OS thread during execution.
+
+Mutable profile data for that state is updated by its owning thread without requiring general-purpose synchronization on normal execution paths.
+
+Independent states maintain independent mutable profiles by default.
+
+### 25.16.1 Compilation workers
+
+If parallel compilation is enabled in a future implementation:
+
+1. The profile snapshot is frozen or copied into an immutable compilation input.
+2. The compilation worker reads the snapshot without mutating the live profile.
+3. Generated code and metadata are verified.
+4. Dependencies and target assumptions are revalidated.
+5. Publication occurs through the existing safe-point and code-cache publication protocol.
+
+A background compiler MUST NOT directly modify mutable profile state belonging to an executing VM.
+
+## 25.17 Correctness and Safety Requirements
+
+Profiling information is never a correctness authority.
+
+The following requirements are mandatory:
+
+- Type profiles cannot authorize unguarded operations on dynamic values.
+- Branch profiles cannot remove semantically necessary control flow.
+- Call profiles cannot bypass required call-target validation.
+- Table profiles cannot bypass storage-generation or metatable checks.
+- Allocation profiles cannot remove required GC barriers.
+- Lifetime estimates cannot establish object liveness.
+- JIT effectiveness records cannot authorize unsafe code-cache reclamation.
+- Persistent profiles cannot bypass bytecode or native-code verification.
+- Profile changes cannot modify canonical prototypes or alter Lua-visible behavior.
+
+The portable C23 switch interpreter remains the semantic oracle.
+
+All optimized execution forms must continue to produce equivalent observable Lua behavior.
+
+## 25.18 Diagnostics and Observability
+
+LJX provides optional profiling diagnostics.
+
+The diagnostic interface should expose:
+
+- Function and block execution frequencies.
+- Type distribution summaries.
+- Branch probability estimates.
+- Call-target classifications.
+- Table-cache hit/miss distributions.
+- Allocation and survival statistics.
+- Trace compilation and execution statistics.
+- Guard failure and deoptimization summaries.
+- Optimization profitability estimates.
+- Profile memory consumption.
+
+### 25.18.1 Optimization explanations
+
+The compiler SHOULD support optimization remarks describing:
+
+- Which profile information motivated an optimization.
+- Which transformation was selected.
+- Which assumptions were guarded.
+- Which optimization opportunities were rejected.
+- Why a trace was not compiled or recompiled.
+- Why an existing specialization was reduced or abandoned.
+
+Remarks are diagnostic data and are disabled or sampled in normal release execution.
+
+## 25.19 Testing and Verification
+
+The profiling subsystem requires dedicated correctness, overhead, and integration tests.
+
+### Unit tests
+
+- Counter saturation and reset behavior.
+- Profile-site creation and destruction.
+- Type-state transitions.
+- Polymorphic entry limits.
+- Branch probability calculation.
+- Call-target classification.
+- Profile confidence calculation.
+- Stability and decay behavior.
+- Profitability estimation.
+- Profile persistence validation.
+
+### Integration tests
+
+- Tier 1 compilation using type and branch profiles.
+- Tier 2 trace selection using profile information.
+- Profile-guided inlining.
+- Profile-guided side-trace selection.
+- Guard failure feedback.
+- Trace reoptimization.
+- Megamorphic fallback.
+- Table mutation and profile invalidation.
+- Allocation profiling under collection pressure.
+- Profile isolation across independent states.
+- Profile loading with incompatible program fingerprints.
+
+### Stress tests
+
+- Profile memory exhaustion.
+- Counter saturation.
+- Rapidly changing type distributions.
+- Repeated call-target changes.
+- Repeated table resizing.
+- Repeated trace invalidation.
+- High allocation rates.
+- Repeated compilation failures.
+- Profile persistence corruption.
+- Profiling enabled and disabled during supported execution boundaries.
+
+### Differential correctness
+
+The same programs must execute correctly with:
+
+1. Profiling disabled.
+2. Minimal profiling enabled.
+3. Adaptive profiling enabled.
+4. Detailed diagnostic profiling enabled.
+
+All modes must preserve the same observable Lua semantics.
+
+## 25.20 Performance Acceptance
+
+The profiling architecture is accepted only when it demonstrates measurable improvements in the existing benchmark suite.
+
+The evaluation must report:
+
+- Profiling-disabled baseline performance.
+- Minimal profiling overhead.
+- Adaptive profiling overhead.
+- Detailed profiling overhead.
+- Profile memory consumption.
+- Compilation latency.
+- Number of additional or avoided compilations.
+- Guard failure rates.
+- Native code size.
+- Execution-time changes.
+- Cold-start and steady-state effects.
+
+Profiling must be evaluated separately for arithmetic, table-heavy, call-heavy, allocation-heavy, coroutine-heavy, and mixed application workloads.
+
+A profile-guided optimization is accepted only when its benefits exceed measurement noise and its total costs are justified.
+
+An improvement to one workload must not conceal a material regression elsewhere.
+
+The existing Section 21 performance acceptance requirements remain authoritative.
+
+## 25.21 Implementation Priority
+
+Implementation proceeds incrementally.
+
+| Phase | Deliverable | Exit criteria |
+|---|---|---|
+| 1 | Unified profile data model | Bounded, per-state profile storage and validated site identities |
+| 2 | Basic execution and branch profiling | Accurate counters with measured low overhead |
+| 3 | Type and call-site profiling | Correct monomorphic, polymorphic, and megamorphic classification |
+| 4 | Table and allocation profiling | Reliable integration with existing runtime metadata |
+| 5 | JIT effectiveness profiling | Guard, exit, compilation, and code-size measurements |
+| 6 | Optimization feedback interface | Tier 1 and Tier 2 can consume analyzed profiles |
+| 7 | Adaptive optimization policies | Stable thresholds, hysteresis, and bounded recompilation |
+| 8 | Profitability evaluation | Compilation decisions account for observed optimization results |
+| 9 | Profile persistence | Validated, optional profile export and import |
+| 10 | Full integration and tuning | Correctness, overhead, and representative performance gates pass |
+
+## 25.22 Architecture Constraints and Non-Goals
+
+This section does not introduce:
+
+- A replacement interpreter.
+- A replacement bytecode format.
+- A replacement IR.
+- A replacement JIT architecture.
+- A new execution tier.
+- A new garbage collector.
+- A mandatory external profiling runtime.
+- A mandatory machine-learning model.
+- A requirement for persistent profiles.
+- A requirement for concurrent execution of one `lua_State`.
+
+The profiling system is an incremental addition to the architecture established by Sections 3, 6, 7, 8, 9, 10, 16, 18, 19, and 21.
+
+It extends the existing system rather than creating a parallel implementation.
+
+## 25.23 Final Design Principle
+
+LJX should not spend equal optimization effort on every part of a program.
+
+It should identify where execution time is actually being spent, determine which runtime characteristics are sufficiently stable to exploit, estimate whether an optimization will repay its cost, and adapt when observed behavior changes.
+
+Runtime feedback must improve the quality of optimization decisions without becoming a source of semantic assumptions.
+
 # Final Architecture Statement
 
 LJX is a register-based Lua 5.1-compatible VM with an assembly-specialized interpreter, a tiered tracing JIT, typed trace SSA with partitioned effects, a direct native backend, and a non-moving incremental generational collector. Its performance strategy is to specialize only where runtime evidence justifies it, preserve exact language behavior through guards and snapshots, and spend assembly effort only on measured critical paths.
