@@ -803,8 +803,6 @@ cmp     rdx, r8
     add     rsp, 32
     jmp     .Ldispatch
 
-
-/* RETURN hot path (fixed count; multret B==0 falls back to C) */
 .Lh_GETUPVAL:
     mov     ecx, eax
     mov     edx, eax
@@ -1020,7 +1018,7 @@ ljx_mod_fast:
     .quad   .Lslow           /* 31 SETUPVAL */
     .quad   .Lslow           /* 32 CALL */
     .quad   .Lslow           /* 33 TAILCALL */
-    .quad   .Lh_RETURN       /* 34 */
+    .quad   .Lslow           /* 34 RETURN (C: frame exit) */
     .quad   .Lslow           /* 35 VARARG */
     .quad   .Lslow           /* 36 CLOSURE */
     .quad   .Lslow           /* 37 CLOSE */
