@@ -255,6 +255,127 @@ ljx_asm_run:
     mov     [r12 + rcx*8], rdx
     jmp     .Ldispatch
 
+
+/* GETTABLE fast path: array part, integer key 1..asize (hot in
+ * table-heavy loops; hash/string keys fall back to the C slow path) */
+.Lh_GETTABLE:
+    mov     ecx, eax
+    mov     edx, eax
+    shr     ecx, 18
+    and     ecx, 0xff              /* A */
+    and     edx, 0x1ff             /* B: table reg */
+    shr     eax, 9
+    and     eax, 0x1ff             /* C: key (RK) */
+    test    eax, 0x100
+    jz      1f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    mov     rax, [r9 + rax*8 - 0x800]
+    jmp     5f
+1:
+    mov     rax, [r12 + rax*8]
+5:
+    mov     r8, [r12 + rdx*8]      /* tv = base[B] */
+    mov     r9, r8
+    shr     r9, 48
+    cmp     r9, 0x7ffc             /* tag == TAB? */
+    jne     .Lslow
+    /* key numeric? */
+    mov     r10, rax
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    movq    xmm0, rax              /* key */
+    /* t = unbox(tv): tv & 0x0000ffffffffffff */
+    mov     r8, r8
+    mov     rdx, 0x0000ffffffffffff
+    and     r8, rdx
+    mov     edx, [r8 + 32]          /* asize */
+    cvtsi2sd xmm1, rdx              /* (double)asize+1 */
+    addsd   xmm1, [rip + .Lone]
+    ucomisd xmm0, xmm1
+    jae     .Lslow                  /* key >= asize+1 */
+    movsd   xmm2, [rip + .Lone]
+    ucomisd xmm0, xmm2
+    jb      .Lslow                  /* key < 1 */
+    comisd  xmm0, xmm2              /* NaN key? unordered falls to slow */
+    jp      .Lslow
+    cvttsd2si r9, xmm0              /* integral check via round-trip */
+    cvtsi2sd xmm2, r9
+    ucomisd xmm2, xmm0
+    jp      .Lslow
+    jne     .Lslow
+    /* in-range integral: array[k-1] */
+    mov     rdx, [r8 + 48]          /* t->array */
+    mov     rax, [rdx + r9*8 - 8]
+    mov     [r12 + rcx*8], rax
+    jmp     .Ldispatch
+
+.Lh_SETTABLE:
+    mov     ecx, eax
+    mov     edx, eax
+    mov     r8d, eax
+    shr     ecx, 18
+    and     ecx, 0xff               /* A: table reg */
+    and     edx, 0x1ff              /* B: key (RK) */
+    shr     r8d, 9
+    and     r8d, 0x1ff              /* C: value (RK) */
+    test    edx, 0x100
+    jz      1f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    and     edx, 0xff
+    mov     rdx, [r9 + rdx*8]
+    jmp     5f
+1:
+    mov     rdx, [r12 + rdx*8]
+5:
+    test    r8d, 0x100
+    jz      6f
+    mov     r9, [r11 + C_p]
+    mov     r9, [r9 + P_consts]
+    mov     r8, [r9 + r8*8 - 0x800]
+    jmp     7f
+6:
+    mov     r8, [r12 + r8*8]
+7:
+    mov     r9, [r12 + rcx*8]      /* tv = base[A] */
+    mov     r10, r9
+    shr     r10, 48
+    cmp     r10, 0x7ffc
+    jne     .Lslow
+    mov     r9, r9
+    mov     rax, 0x0000ffffffffffff
+    and     r9, rax
+    /* key fast checks (same as GETTABLE) */
+    mov     r10, rdx
+    shr     r10, 32
+    xor     r10d, 0x80000000
+    cmp     r10d, 0xFFF80000
+    jae     .Lslow
+    movq    xmm0, rdx
+    mov     eax, [r9 + 32]         /* asize */
+    cvtsi2sd xmm1, rax
+    addsd   xmm1, [rip + .Lone]
+    ucomisd xmm0, xmm1
+    jae     .Lslow
+    movsd   xmm2, [rip + .Lone]
+    ucomisd xmm0, xmm2
+    jb      .Lslow
+    comisd  xmm0, xmm2
+    jp      .Lslow
+    cvttsd2si rax, xmm0
+    cvtsi2sd xmm2, rax
+    ucomisd xmm2, xmm0
+    jp      .Lslow
+    jne     .Lslow
+    /* store: array[k-1] = v; bump epoch (T_epoch at 24) */
+    mov     rdx, [r9 + 48]
+    mov     [rdx + rax*8 - 8], r8
+    add     qword ptr [r9 + 24], 1
+    jmp     .Ldispatch
+
 .Lh_UNM:
     mov     ecx, eax
     mov     edx, eax
@@ -811,6 +932,8 @@ ljx_mod_fast:
     .quad   0x8000000000000000
 .Lnan:
     .quad   0xfff8000000000000
+.Lone:
+    .quad   0x3ff0000000000000
 
     .align 64
 .Ldispatch_table:
@@ -838,8 +961,8 @@ ljx_mod_fast:
     .quad   .Lslow           /* 21 TFORCALL */
     .quad   .Lslow           /* 22 TFORLOOP */
     .quad   .Lslow           /* 23 NEWTABLE */
-    .quad   .Lslow           /* 24 GETTABLE */
-    .quad   .Lslow           /* 25 SETTABLE */
+    .quad   .Lh_GETTABLE      /* 24 */
+    .quad   .Lh_SETTABLE      /* 25 */
     .quad   .Lslow           /* 26 SELF */
     .quad   .Lslow           /* 27 SETLIST */
     .quad   .Lh_GETGLOBAL    /* 28 */
