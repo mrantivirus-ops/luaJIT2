@@ -718,7 +718,54 @@ cmp     rdx, r8
     and     edx, 0x3ffff           /* Bx */
     mov     r9, [r11 + C_p]
     mov     r8, [r9 + P_consts]
-    mov     r8, [r8 + rdx*8]       /* key */
+    mov     r8, [r8 + rdx*8]       /* key: interned string (boxed) */
+    /* inline hash-part lookup; string keys never take the array part.
+     * value_hash(str) = ((0x100000001B3 ^ s->hash) ^ s->len) * K;
+     *                      h ^= h >> 29
+     * scratch regs here: rax, rdx, rsi, rdi, r9, r10 only — r11 holds
+     * the closure and stays untouched on the fast path */
+    mov     rax, 0x0000ffffffffffff
+    and     rax, r8                /* String* */
+    mov     r9d, [rax + 24]        /* s->hash */
+    mov     r10d, [rax + 28]       /* s->len (upper 32 zeroed) */
+    mov     rax, 0x100000001B3
+    xor     rax, r9
+    xor     rax, r10
+    mov     r9, 0x9E3779B97F4A7C15
+    imul    rax, r9
+    mov     r9, rax
+    shr     r9, 29
+    xor     rax, r9                /* rax = value_hash(key) */
+    mov     r9, [r15 + L_gtab]    /* gtab */
+    mov     edx, [r9 + 36]         /* hmask */
+    mov     rsi, rax
+    shr     rsi, 20
+    and     esi, edx               /* slot i */
+    mov     rdi, rax
+    shr     rdi, 32
+    and     edi, 0x7f
+    or      edi, 0x80              /* fp byte */
+    mov     r10, [r9 + 56]         /* ctrl */
+1:
+    movzx   eax, byte ptr [r10 + rsi]
+    test    eax, eax
+    jz      5f                     /* miss -> C lookup */
+    cmp     eax, edi
+    jne     2f
+    mov     rax, [r9 + 64]         /* hkeys */
+    cmp     [rax + rsi*8], r8     /* interned: pointer equality */
+    je      3f
+2:
+    inc     esi
+    and     esi, edx
+    jmp     1b
+3:
+    mov     r10, [r9 + 72]         /* hvals */
+    mov     rax, [r10 + rsi*8]
+    mov     [r12 + rcx*8], rax
+    jmp     .Ldispatch
+5:
+    /* miss: fall back to ljx_tab_get (metatable, absent -> NIL) */
     sub     rsp, 32
     mov     [rsp], rcx
     mov     [rsp + 8], r11
