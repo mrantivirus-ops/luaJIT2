@@ -4167,7 +4167,550 @@ An exception MUST identify the requirement, scope, rationale, risks, compensatin
 Audit tools and versions MUST be recorded. Automated findings MUST be retained with the source revision they analyzed.
 
 ---
+# PART XXXV. COMPREHENSIVE C AND ASSEMBLY PROHIBITION REGISTER
 
+# 85. Universal C and Assembly Anti-Pattern Prohibitions
+
+## 85.1 Authority and Scope
+
+This section establishes additional mandatory prohibitions governing all production C23 and GNU extended inline assembly.
+
+Its purpose is to eliminate unsafe, incorrect, misleading, unnecessarily inefficient, nonportable, compiler-hostile, ABI-violating, and difficult-to-verify implementation practices.
+
+The prohibitions apply to:
+
+- Handwritten C source.
+- Handwritten inline assembly.
+- Compiler-specific extensions.
+- Macros and generated C source.
+- Generated inline assembly.
+- Architecture-specific implementations.
+- SIMD implementations.
+- Atomic and synchronization implementations.
+- Memory-management implementations.
+- Optimization-generated candidates.
+- C and assembly interfaces.
+
+This section supplements Parts II through VII and MUST NOT be interpreted as weakening any existing requirement.
+
+A prohibited practice MUST NOT become acceptable merely because it produces faster benchmark results.
+
+A narrowly permitted exception elsewhere in HPCS MUST satisfy the applicable exception and conformance requirements. No exception may authorize undefined behavior, incorrect compiler contracts, ABI violations, data races, or invalid machine-state transitions.
+
+## 85.2 Universal Semantic Violations
+
+The following practices are prohibited:
+
+1. Relying on undefined behavior to obtain a performance advantage.
+2. Relying on unspecified evaluation results where program correctness depends on a particular result.
+3. Relying on undocumented implementation behavior.
+4. Relying on undocumented compiler behavior.
+5. Relying on accidental register assignments.
+6. Relying on accidental instruction scheduling.
+7. Relying on accidental stack layout.
+8. Relying on undocumented object representation.
+9. Relying on unverified alignment.
+10. Relying on unverified pointer provenance.
+11. Relying on unverified aliasing assumptions.
+12. Relying on undefined integer conversions or arithmetic.
+13. Relying on uninitialized register or memory contents.
+14. Relying on compiler behavior that changes between optimization levels.
+15. Relying on a particular compiler's behavior without declaring that compiler as part of the implementation contract.
+16. Treating successful compilation as proof of correctness.
+17. Treating successful testing as proof that undefined behavior is absent.
+18. Treating formal equivalence under an incomplete semantic model as proof of complete program equivalence.
+19. Treating a successful benchmark as justification for violating the language or architecture contract.
+20. Treating an instruction's apparent simplicity as evidence of correctness or performance superiority.
+
+Every implementation MUST have a valid semantic basis for its behavior.
+
+## 85.3 Prohibited C Source Engineering Practices
+
+### 85.3.1 Macro abuse
+
+The following are prohibited:
+
+- Macros that evaluate arguments multiple times when the caller could supply side effects.
+- Macros that conceal modifications to their arguments.
+- Macros that conceal control flow.
+- Macros that conceal function-like calls with unexpected side effects.
+- Macros that introduce undeclared dependencies.
+- Macros that modify variables outside their documented scope.
+- Macros that create temporary identifiers with collision risks.
+- Macros that silently change type semantics.
+- Macros that depend on accidental operator precedence.
+- Macros that conceal pointer arithmetic or memory accesses.
+- Macros that imitate language constructs while changing their evaluation behavior.
+- Macros that redefine language keywords or reserved identifiers.
+- Macros that silently override platform or compiler definitions.
+
+Complex computational behavior MUST use explicitly typed functions or other auditable mechanisms.
+
+### 85.3.2 Expression abuse
+
+The following are prohibited:
+
+- Expressions with multiple side effects on the same object without defined sequencing.
+- Expressions whose behavior depends on evaluation order not guaranteed by C.
+- Obscured integer promotions.
+- Obscured narrowing conversions.
+- Unnecessary chained assignments in computational expressions.
+- Hidden pointer modifications.
+- Hidden memory writes.
+- Arithmetic whose intermediate range cannot be established.
+- Conditional expressions that conceal incompatible conversion behavior.
+- Unnecessary implicit conversions between integers, pointers, and floating-point types.
+- Dependence on signed overflow for loop termination.
+- Dependence on invalid shift behavior.
+- Dependence on arithmetic wraparound where the language does not guarantee it.
+
+Performance-critical expressions MUST have understandable type, range, and evaluation semantics.
+
+### 85.3.3 Misuse of volatile
+
+The following are prohibited:
+
+- Using `volatile` as a substitute for atomic operations.
+- Using `volatile` as a substitute for mutexes.
+- Using `volatile` as a substitute for memory barriers.
+- Using `volatile` to repair data races.
+- Marking ordinary computational variables volatile to prevent compiler optimization.
+- Marking entire data structures volatile without an access contract.
+- Using volatile accesses as proof of inter-thread visibility.
+- Adding volatile qualifiers to conceal incorrect optimization assumptions.
+
+Volatile access MUST have a documented purpose, such as an applicable hardware or externally observable access contract.
+
+### 85.3.4 Initialization and state abuse
+
+The following are prohibited:
+
+- Reading uninitialized local variables.
+- Reading uninitialized heap memory as application data.
+- Reading uninitialized padding bytes.
+- Using partially initialized objects without an explicit validity contract.
+- Treating uninitialized memory as a performance optimization.
+- Reusing storage without respecting object lifetime.
+- Assuming a constructor or initialization routine has been called without establishing that fact.
+- Depending on global initialization order across translation units.
+- Using stale references after object replacement.
+- Allowing object state to become inconsistent during initialization.
+
+### 85.3.5 Error-handling abuse
+
+The following are prohibited:
+
+- Ignoring errors from operations that can fail.
+- Ignoring allocation failure.
+- Ignoring I/O failure where the result matters.
+- Ignoring synchronization failures.
+- Returning success after an incomplete operation.
+- Using arbitrary sentinel values without an unambiguous contract.
+- Using assertions as the sole validation mechanism for untrusted input.
+- Depending on assertions for required release-build behavior.
+- Continuing execution after an unrecoverable invariant violation without an established recovery mechanism.
+- Silently converting errors into valid-looking results.
+- Replacing explicit error propagation with undocumented global error state.
+
+Every failure path MUST have defined behavior.
+
+## 85.4 Pointer, Type, and Object Representation Abuse
+
+The following are prohibited:
+
+1. Dereferencing null pointers.
+2. Dereferencing dangling pointers.
+3. Accessing objects outside their lifetime.
+4. Performing out-of-bounds memory accesses.
+5. Forming or using invalid pointer arithmetic.
+6. Using one-past pointers as dereferenceable pointers.
+7. Treating arbitrary integer values as valid pointers.
+8. Reconstructing pointers through unsupported integer transformations.
+9. Dereferencing pointers without satisfying alignment requirements.
+10. Accessing objects through incompatible effective types.
+11. Violating strict-aliasing requirements.
+12. Modifying genuinely const objects.
+13. Treating arbitrary byte sequences as valid typed objects.
+14. Assuming pointer arithmetic can cross object boundaries.
+15. Keeping pointers into movable storage without tracking relocation.
+16. Using stale references after container modification.
+17. Using arbitrary structure layouts as serialized formats.
+18. Comparing object representations when padding makes the comparison invalid.
+19. Assuming structures have identical layouts across unrelated ABI environments.
+20. Assuming pointers have a particular width without a target contract.
+
+Pointer tagging, custom object representations, and specialized memory layouts MUST have explicit representation, lifetime, alignment, and provenance contracts.
+
+## 85.5 Prohibited Memory and Resource Practices
+
+The following are prohibited:
+
+- Unbounded stack consumption.
+- Unbounded memory consumption.
+- Allocation without capacity planning in bounded-resource components.
+- Allocation-size calculations susceptible to unchecked overflow.
+- Hidden allocation in hot computational paths.
+- Repeated allocation and release where a valid reusable-storage implementation is available and superior.
+- Fragmentation-producing allocation patterns left uninvestigated in performance-critical systems.
+- Untracked ownership transfer.
+- Multiple owners independently releasing the same allocation.
+- Use-after-free.
+- Double-free.
+- Memory leaks in components with a defined lifetime and resource-release contract.
+- Reallocation while dependent pointers remain untracked.
+- Incorrectly aligned SIMD buffers.
+- Reading beyond an allocated vector tail.
+- Writing beyond an allocated vector tail.
+- Assuming padding provides valid accessible storage.
+- Assuming an allocation has more capacity than requested.
+- Using memory after failed initialization.
+- Uncontrolled temporary buffers in inner loops.
+
+Every allocation MUST have a defined ownership, capacity, alignment, lifetime, and release policy.
+
+## 85.6 Prohibited Concurrency Practices
+
+The following are prohibited:
+
+1. Data races.
+2. Unsynchronized shared mutable state.
+3. Volatile-based thread synchronization.
+4. Incorrect atomic memory ordering.
+5. Using relaxed atomics where stronger synchronization is required.
+6. Using sequentially consistent atomics unnecessarily when a weaker valid ordering is established.
+7. Incorrect double-checked locking.
+8. Lock-free algorithms with unverified progress assumptions.
+9. Incorrect compare-and-swap retry logic.
+10. Uncontrolled ABA-sensitive algorithms.
+11. Spinlocks without bounded or justified progress behavior.
+12. Busy-waiting without a defined termination condition.
+13. Locks held across callbacks with uncontrolled reentrancy.
+14. Locks held across unnecessary blocking operations.
+15. Lock-order inversions.
+16. Synchronization implemented through undocumented compiler behavior.
+17. Assuming atomic operations are automatically lock-free.
+18. Assuming a processor fence creates a valid C-level happens-before relationship.
+19. Assuming a compiler barrier provides hardware synchronization.
+20. Unbounded concurrent queues where the system contract requires bounded resource use.
+
+Assembly-based synchronization MUST establish correctness under both the C memory model and the target architecture's memory-ordering requirements.
+
+## 85.7 Prohibited GNU Extended Inline Assembly Practices
+
+### 85.7.1 Incorrect assembly contracts
+
+The following are absolutely prohibited:
+
+- Modifying an input-only operand.
+- Omitting a required output operand.
+- Declaring a modified operand as input-only.
+- Incorrectly declaring read/write operands.
+- Omitting required tied-operand constraints.
+- Omitting required early-clobber constraints.
+- Using incorrect register constraints.
+- Using incorrect immediate constraints.
+- Using incorrect operand widths.
+- Omitting modified-register clobbers.
+- Omitting condition-code clobbers.
+- Omitting required memory effects.
+- Declaring registers as clobbered when they are actually required as live outputs without modeling the dependency correctly.
+- Assuming compiler-generated register allocations.
+- Assuming particular operands cannot overlap without constraints establishing that fact.
+- Accessing memory that is invisible to the compiler's operand and clobber model.
+- Relying on implicit operands without modeling them.
+- Relying on implicit architectural state without modeling it.
+
+Every assembly block MUST describe its complete compiler-visible interface.
+
+### 85.7.2 Assembly volatility abuse
+
+The following are prohibited:
+
+- Using `volatile` merely to prevent an assembly block from being optimized away when its actual semantics are incorrectly described.
+- Using `volatile` to conceal missing output operands.
+- Using `volatile` to conceal missing memory effects.
+- Using `volatile` to force arbitrary instruction placement.
+- Using `volatile` as a hardware memory fence.
+- Using `volatile` as a substitute for atomic synchronization.
+- Using empty volatile assembly as a substitute for correct program dependencies.
+- Marking pure computational assembly volatile without a documented semantic reason.
+
+An assembly block MUST accurately describe its behavior regardless of whether it is volatile.
+
+### 85.7.3 Register misuse
+
+The following are prohibited:
+
+- Hardcoding registers that the compiler may allocate to unrelated live operands.
+- Modifying compiler-managed registers without declaring the modification.
+- Assuming caller-saved registers contain particular values.
+- Assuming callee-saved registers can be modified without preserving the applicable ABI contract.
+- Using fixed registers without appropriate constraints.
+- Leaving partially modified register values when the output contract requires the complete value.
+- Assuming register aliases are independent.
+- Ignoring partial-register behavior.
+- Ignoring vector-register width relationships.
+- Ignoring register pressure introduced by assembly constraints.
+- Destroying live values through undeclared register dependencies.
+- Depending on flags left over from unrelated instructions.
+
+The register allocator MUST be treated as an active participant in extended inline assembly compilation.
+
+### 85.7.4 Memory-effect misuse
+
+The following are prohibited:
+
+- Omitting memory constraints for accessed memory that requires compiler visibility.
+- Using blanket memory clobbers to conceal an incorrectly modeled interface.
+- Adding unnecessary memory clobbers without investigating their optimization impact.
+- Treating a compiler memory barrier as a processor fence.
+- Treating a processor fence as a complete C synchronization operation.
+- Assuming ordinary loads and stores are automatically atomic.
+- Assuming aligned access is automatically synchronized.
+- Assuming a memory operation cannot fault without establishing that property.
+- Accessing an object without satisfying its applicable alignment and lifetime requirements.
+- Reordering memory operations contrary to the required memory model.
+
+Precise memory operands SHOULD be used whenever they correctly express the operation.
+
+### 85.7.5 Hidden control flow
+
+The following are prohibited:
+
+- Branching out of an assembly block without an accurately represented control-flow contract.
+- Branching into unrelated assembly or C code.
+- Returning directly from ordinary inline assembly.
+- Hiding calls inside assembly.
+- Modifying the return address.
+- Modifying the stack frame without an approved platform-level implementation mechanism.
+- Using undocumented jumps.
+- Depending on fallthrough into unrelated assembly.
+- Introducing untracked exception paths.
+- Using basic assembly to conceal compiler-visible side effects inside ordinary functions.
+
+### 85.7.6 Assembly template and directive abuse
+
+The following are prohibited:
+
+- Embedding arbitrary section changes in ordinary inline assembly.
+- Defining externally visible symbols through ordinary function-local inline assembly.
+- Modifying assembler or linker state in a way that affects unrelated compilation units.
+- Using non-unique local labels that can collide after inlining or duplication.
+- Mixing assembler dialects without explicit compiler support.
+- Using incorrect operand escaping.
+- Using textual substitution as a substitute for instruction parsing.
+- Embedding undocumented raw instruction encodings.
+- Creating compiler-invisible dependencies through assembly symbols.
+- Depending on source-order placement of unrelated assembly blocks.
+- Introducing untracked relocation or symbol assumptions.
+
+Assembly directives and specialized encodings MUST be isolated to mechanisms with a defined assembler, compiler, linker, and ABI contract.
+
+## 85.8 Prohibited Stack and Architectural-State Manipulation
+
+Ordinary GNU extended inline assembly MUST NOT:
+
+1. Leave RSP or SP modified.
+2. Leave frame-pointer state corrupted.
+3. Modify the stack without an accurately supported contract.
+4. Perform hidden stack allocation.
+5. Leave unmatched push/pop operations.
+6. Break required stack alignment.
+7. Assume the presence of a red zone where the applicable ABI does not guarantee it.
+8. Assume the red zone remains available across calls.
+9. Modify return-address storage.
+10. Change preserved registers without respecting compiler and ABI requirements.
+11. Leave the x86 direction flag in an unexpected state.
+12. Modify floating-point control state without a documented contract.
+13. Modify AArch64 FPCR or FPSR without a documented contract.
+14. Modify MXCSR without preserving the required environment.
+15. Modify thread-local architectural state without an explicit platform contract.
+16. Modify privileged processor state.
+17. Change execution modes without an approved platform-specific mechanism.
+18. Leave untracked vector or predicate state modifications.
+19. Violate architecture-specific register reservations.
+20. Leave architectural state inconsistent with the declared function contract.
+
+All architectural state modified by assembly MUST either be accurately modeled, restored, or explicitly transferred through a supported interface.
+
+## 85.9 ISA and Instruction-Selection Violations
+
+The following are prohibited:
+
+- Executing instructions unsupported by the qualified processor.
+- Assuming an optional ISA extension exists because another processor supports it.
+- Executing unsupported vector instructions without feature dispatch.
+- Ignoring operating-system vector-state requirements.
+- Using privileged instructions in ordinary user-mode code.
+- Using unsupported instruction encodings.
+- Depending on undocumented instruction behavior.
+- Using instructions with undefined or unpredictable operands.
+- Ignoring instruction exceptions relevant to the program contract.
+- Assuming instruction availability from marketing names alone.
+- Assuming instruction latency is identical across microarchitectures.
+- Assuming an instruction's throughput from one processor applies to another.
+- Using processor-specific instructions without a declared target profile.
+
+Runtime dispatch MUST guarantee that unsupported instruction paths cannot execute.
+
+## 85.10 Prohibited Compiler and Build Manipulation
+
+The following practices are prohibited:
+
+- Disabling warnings globally to conceal defects.
+- Suppressing diagnostics instead of correcting the underlying problem.
+- Disabling strict aliasing to accommodate invalid pointer usage.
+- Enabling fast-math without a compatible numerical contract.
+- Using compiler optimization flags that invalidate defined program behavior.
+- Applying unjustified function-specific optimization attributes.
+- Using false function purity declarations.
+- Using false const-function declarations.
+- Using false cold, hot, or branch-probability annotations.
+- Using false vectorization directives.
+- Using false loop-independence directives.
+- Disabling sanitizers or instrumentation to conceal defects.
+- Depending on compiler-specific behavior without declaring the compiler profile.
+- Using incompatible compiler flags across translation units in violation of ABI or language consistency.
+- Linking incompatible ABI implementations.
+- Using inconsistent structure packing across an interface.
+- Assuming LTO preserves an undocumented behavior.
+- Assuming PGO profiles remain representative after material workload changes.
+
+Compiler settings MUST represent valid implementation assumptions, not instructions to ignore defects.
+
+## 85.11 Prohibited Security Practices
+
+The following are prohibited:
+
+1. Unvalidated untrusted input.
+2. Unbounded memory operations using untrusted lengths.
+3. Integer overflow in security-sensitive allocation or bounds calculations.
+4. Trusting external pointer values.
+5. Trusting externally supplied object representations without validation.
+6. Format-string injection.
+7. Use-after-free in security-sensitive code.
+8. Out-of-bounds access.
+9. Secret-dependent memory access where the security contract requires constant-time execution.
+10. Secret-dependent control flow where the security contract requires constant-time execution.
+11. Treating branchless source code as automatic proof of constant-time behavior.
+12. Treating ordinary benchmark results as proof of side-channel resistance.
+13. Assuming speculative execution cannot expose sensitive data.
+14. Using ordinary memory clearing when secure erasure is required.
+15. Exposing uninitialized memory to external interfaces.
+16. Using incorrect cryptographic arithmetic.
+17. Assuming compiler optimization preserves constant-time properties without validating generated machine code.
+18. Using unreviewed assembly for cryptographic primitives.
+
+Security-sensitive C and assembly MUST satisfy the applicable threat model and generated-code requirements.
+
+## 85.12 Prohibited Performance Engineering Practices
+
+The following practices are prohibited in performance-qualified implementations:
+
+- Optimizing based exclusively on intuition.
+- Assuming handwritten assembly is automatically faster than compiler-generated code.
+- Assuming fewer instructions necessarily means better performance.
+- Assuming fewer branches necessarily means better performance.
+- Assuming branchless code is always faster.
+- Assuming SIMD is always faster.
+- Assuming wider SIMD is always faster.
+- Assuming loop unrolling is always beneficial.
+- Assuming inlining always improves performance.
+- Assuming prefetching always improves performance.
+- Assuming fewer memory accesses always improve the complete workload without measuring the resulting implementation.
+- Assuming a particular cache layout is optimal across processors.
+- Assuming an instruction latency table proves whole-kernel performance.
+- Optimizing a microbenchmark that does not represent the deployment workload.
+- Ignoring register spills introduced by an optimization.
+- Ignoring instruction-cache growth.
+- Ignoring address-generation pressure.
+- Ignoring memory-bandwidth limits.
+- Ignoring dependency chains.
+- Ignoring synchronization overhead.
+- Ignoring compiler-generated code around inline assembly.
+- Accepting an assembly block without examining its surrounding C implementation.
+- Replacing a compiler intrinsic with assembly without comparative evidence.
+- Maintaining redundant specialized implementations without a measurable or architectural justification.
+
+Every substantial performance transformation MUST be evaluated against a valid reference implementation.
+
+Correctness MUST be established before performance results can qualify a candidate.
+
+## 85.13 Prohibition Against Evasion
+
+No implementation may evade an HPCS prohibition by changing its apparent representation.
+
+In particular:
+
+- A prohibited operation hidden inside a macro remains prohibited.
+- A prohibited operation introduced by generated source remains prohibited.
+- A prohibited operation introduced by an inline assembly template remains prohibited.
+- A prohibited operation introduced by compiler-specific attributes remains prohibited.
+- A prohibited operation introduced by a function pointer remains prohibited.
+- A prohibited operation introduced by a linker or assembler mechanism remains prohibited.
+- A prohibited operation introduced through an external library remains subject to the applicable interface and implementation requirements.
+- A prohibited operation introduced by an optimizer-generated candidate remains prohibited.
+
+The actual compiled and executed behavior MUST be considered, not merely the visible spelling of the source.
+
+## 85.14 Catch-All Engineering Prohibition
+
+Any programming practice MUST be rejected when it satisfies one or more of the following conditions:
+
+1. It violates ISO C23 semantics or an explicitly declared and supported language extension.
+2. It violates the target ISA contract.
+3. It violates the applicable ABI.
+4. It introduces undefined behavior.
+5. It introduces an unmodeled compiler-visible side effect.
+6. It depends on an undocumented assumption.
+7. It invalidates memory or object-lifetime guarantees.
+8. It invalidates concurrency correctness.
+9. It invalidates security requirements.
+10. It makes correctness dependent on accidental compiler output.
+11. It conceals an error or invalid state.
+12. It introduces unnecessary machine-state dependencies without justification.
+13. It cannot satisfy the required verification obligations.
+14. It introduces a known defect that has not been corrected.
+
+A programming technique MUST NOT be accepted simply because it is common, widely copied, or used by an existing high-performance project.
+
+## 85.15 Mandatory Enforcement
+
+HPCS implementations MUST enforce this section through a combination of:
+
+- C23 compiler diagnostics.
+- Static analysis.
+- Prohibited-feature detection.
+- Macro and preprocessor inspection.
+- Pointer and lifetime analysis.
+- Integer-range analysis.
+- Allocation and ownership analysis.
+- Concurrency analysis.
+- Inline assembly parsing.
+- Operand-constraint validation.
+- Register-clobber validation.
+- Architectural-state validation.
+- ABI verification.
+- Generated-machine-code inspection.
+- Differential testing.
+- Property-based testing.
+- Sanitizer testing where applicable.
+- Formal verification where applicable.
+- Hardware-specific qualification.
+
+The audit MUST inspect preprocessed source and generated assembly where necessary to detect violations concealed by macros, extensions, attributes, generated code, or inline assembly.
+
+Every detected violation MUST be:
+
+1. Corrected.
+2. Rejected as an invalid implementation.
+3. Or handled through an explicitly permitted, documented exception satisfying the governing conformance requirements.
+
+A passing benchmark MUST NOT override a failed correctness or conformance audit.
+
+**Final requirement:** HPCS MUST prohibit unsafe, incorrect, unverifiable, compiler-hostile, ABI-violating, and unjustifiably inefficient C and assembly practices throughout the entire implementation. Neither language, abstraction level, optimization technique, nor source-generation mechanism provides an exemption from these requirements.
+
+---
 # APPENDIX G. PERFORMANCE CONTRACT TEMPLATE
 
 Every performance-critical component SHOULD use the following template as a starting point.
