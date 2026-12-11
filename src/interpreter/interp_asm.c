@@ -396,7 +396,8 @@ int ljxai_step(VMCtx *vm) {
             for (uint32_t k = narg; k < cp->framesize; k++) { win[1 + k] = LJX_NIL; }
             /* nested asm run of the callee: results land at win */
             VMCtx sub;
-            memset(&sub, 0, sizeof sub);
+            sub.status = 0;            /* only fields read before set */
+            sub.a_out = 0;
             sub.L = vm->L;
             sub.stack = vm->stack;
             sub.base = win + 1;
@@ -404,6 +405,7 @@ int ljxai_step(VMCtx *vm) {
             sub.cl = cl;
             sub.pc = 0;
             sub.callwin = win;
+            sub.newcl = NULL; sub.newbase = NULL; sub.newtop = 0;
             /* pin L->top above the callee window so GC sees the frame
              * (regs above L->top are not scanned otherwise) */
             uint32_t savedtop = vm->L->top;
@@ -488,7 +490,8 @@ int ljxai_step(VMCtx *vm) {
         /* run the callee over the tail window; then behave like
          * RETURN n at a: results to callwin, upvalues closed */
         VMCtx sub;
-        memset(&sub, 0, sizeof sub);
+        sub.status = 0;
+        sub.a_out = 0;
         sub.L = vm->L;
         sub.stack = vm->stack;
         sub.base = twin;
