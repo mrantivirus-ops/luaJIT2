@@ -759,9 +759,12 @@ ljx_mod_fast:
     movq    rax, xmm1
     test    rax, rax
     jz      1f
-    divsd   xmm0, xmm1
-    roundsd xmm0, xmm0, 9
-    mulsd   xmm0, xmm1
+    movsd   xmm2, xmm0          /* a */
+    divsd   xmm0, xmm1          /* q = a/b */
+    roundsd xmm0, xmm0, 1       /* floor(q) */
+    mulsd   xmm0, xmm1          /* floor(q)*b */
+    subsd   xmm2, xmm0          /* a - floor(a/b)*b */
+    movsd   xmm0, xmm2
     ret
 1:
     movq    xmm0, [rip + .Lnan]
